@@ -19,6 +19,7 @@ O cliente fala com o Gateway, o Gateway com o coordenador do Controle e o Contro
 ```
 src/common/      DTOs e interfaces RPC compartilhados entre as camadas
 src/common/mock/ Camada de Dados simulada em memória, para testes isolados
+src/common/rmi/  Servidor de nomes (RMI Registry) e utilitários de publicação
 src/controle/    Camada de Controle
 config/          Pilhas de protocolos JGroups (XML)
 lib/             Dependências (JGroups 5.3.24)
@@ -48,7 +49,13 @@ javac --release 11 -cp "lib/*" -d bin $(find src -name '*.java')
 
 ## Execução da camada de Controle
 
-Enquanto a camada de Dados não está integrada, suba a versão simulada. Ela cria o RMI Registry na porta informada, se ainda não existir.
+Primeiro o servidor de nomes, que hospeda o RMI Registry:
+
+```sh
+java -cp "bin:lib/*" common.rmi.ServidorNomes 1099
+```
+
+Enquanto a camada de Dados não está integrada, suba a versão simulada:
 
 ```sh
 java -cp "bin:lib/*" common.mock.DadosMockServer localhost 1099
@@ -76,17 +83,26 @@ Um nó só atende requisições quando é o coordenador do grupo e enxerga a mai
 
 Para testar em uma única máquina, acrescente `-Djava.net.preferIPv4Stack=true -Djgroups.bind_addr=127.0.0.1` ao comando `java`.
 
+### Nós em máquinas diferentes
+
+O RMI Registry padrão recusa registros vindos de outro host. Por isso o `ServidorNomes` roda na máquina do registro e faz o registro em nome dos nós remotos; `common.rmi.Publicador.publicar(...)` escolhe o caminho automaticamente. Nos demais nós basta informar o IP dessa máquina no lugar de `localhost`. Cada processo anuncia nos stubs o endereço da interface de rede que alcança o registro; para forçar outro, use `-Djava.rmi.server.hostname=<ip>`.
+
 ## Camada de Controle
 
 - **Abertura de conta:** UID sequencial replicado entre os nós, saldo inicial de $1.000,00 e bloqueio de nome duplicado.
 - **Login e sessão:** tabela de sessões replicada; um novo login substitui a sessão anterior do mesmo UID.
 - **Transferência:** as duas contas são travadas em ordem crescente de UID e liberadas na ordem inversa, o que elimina deadlock em transferências cruzadas. As travas valem para todo o cluster (`CENTRAL_LOCK2`).
+- **Transferência exatamente uma vez:** cada transferência tem um identificador. O Controle replica a intenção antes de chamar os Dados e, se a resposta se perder ou o coordenador cair, confere o extrato da conta de origem antes de repetir.
 - **Eleição:** o primeiro membro da visão do JGroups é o coordenador e publica o serviço `Controle` no RMI Registry. Quando ele cai, o próximo assume e refaz o registro.
-- **Sincronização:** um nó que entra no grupo recebe as sessões e o contador de UIDs do coordenador.
+- **Sincronização:** um nó que entra no grupo recebe sessões, contador de UIDs e transferências em andamento do coordenador.
+- **Partição de rede:** só a partição com a maioria dos nós atende. Quando as partições se unem, os nós da minoria copiam o estado da maioria antes de voltar a concorrer à coordenação.
 
 ## Convenções entre as camadas
 
 - A senha chega ao Controle já em SHA-256 (`common.util.Hash`); o cálculo é feito pelo Gateway.
 - Um nó de Controle que não é coordenador responde com `RemoteException`. O Gateway deve refazer o lookup de `Controle` e repetir a chamada.
+- O Gateway deve usar `processarTransferencia(idRequisicao, origem, destino, valor)`, gerando um id (UUID) por pedido do cliente e repetindo a chamada com o mesmo id após uma `RemoteException` ou uma resposta "Não foi possível confirmar a transferência".
 - `persistirConta` registra a transação de abertura no extrato da conta nova.
+- `obterExtrato` devolve as transações na ordem em que foram aplicadas, e cada `TRANSFERENCIA_ENVIADA` traz `uidDestino` e `valor`. O Controle depende disso para saber se uma transferência interrompida chegou a ser executada.
 - `montanteTotalBanco` vale `-1` quando a camada de Dados está indisponível.
+- Serviços são registrados com `common.rmi.Publicador.publicar(registro, nome, stub)`.

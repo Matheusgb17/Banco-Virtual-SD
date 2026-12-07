@@ -1,5 +1,7 @@
 package controle;
 
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
@@ -9,6 +11,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import common.IControleService;
+import common.rmi.EnderecoLocal;
+import common.rmi.Publicador;
 
 /** Processo de um nó da camada de Controle. */
 public class ControleNode implements AutoCloseable {
@@ -53,12 +57,18 @@ public class ControleNode implements AutoCloseable {
                 INTERVALO_PUBLICACAO_MS, TimeUnit.MILLISECONDS);
     }
 
-    private Registry localizarRegistro() throws RemoteException {
+    private Registry localizarRegistro() throws Exception {
         Registry existente = LocateRegistry.getRegistry(hostRegistro, portaRegistro);
         try {
             existente.list();
             return existente;
         } catch (RemoteException e) {
+            // Só é possível criar o registro quando ele deveria estar nesta máquina.
+            InetAddress endereco = InetAddress.getByName(hostRegistro);
+            if (!endereco.isLoopbackAddress() && NetworkInterface.getByInetAddress(endereco) == null) {
+                throw new RemoteException("RMI Registry inacessível em " + hostRegistro + ":" + portaRegistro
+                        + ". Inicie o ServidorNomes nessa máquina.", e);
+            }
             System.out.println("[Controle " + nome + "] RMI Registry não encontrado; criando na porta " + portaRegistro);
             return LocateRegistry.createRegistry(portaRegistro);
         }
@@ -76,7 +86,7 @@ public class ControleNode implements AutoCloseable {
                 // Sem bind válido: publica abaixo.
             }
             if (!jaPublicado) {
-                registro.rebind(IControleService.NOME_RMI, stub);
+                Publicador.publicar(registro, IControleService.NOME_RMI, stub);
                 System.out.println("[Controle " + nome + "] coordenador: serviço \"" + IControleService.NOME_RMI
                         + "\" publicado no RMI Registry");
             }
@@ -105,6 +115,12 @@ public class ControleNode implements AutoCloseable {
         String host = args.length > 2 ? args[2] : "localhost";
         int porta = args.length > 3 ? Integer.parseInt(args[3]) : Registry.REGISTRY_PORT;
         String config = args.length > 4 ? args[4] : "config/jgroups-controle.xml";
+
+        // Sem limite de resposta, um nó de Dados travado prenderia o Controle com as contas bloqueadas.
+        if (System.getProperty("sun.rmi.transport.tcp.responseTimeout") == null) {
+            System.setProperty("sun.rmi.transport.tcp.responseTimeout", "10000");
+        }
+        EnderecoLocal.anunciarNoRmi(host);
 
         ControleNode no = new ControleNode(config, GRUPO, nome, tamanho, host, porta);
         Runtime.getRuntime().addShutdownHook(new Thread(no::close));

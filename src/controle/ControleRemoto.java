@@ -49,6 +49,13 @@ public class ControleRemoto implements IControleService {
     }
 
     @Override
+    public RespostaOperacao processarTransferencia(String idRequisicao, String uidOrigem, String uidDestino,
+                                                   double valor) throws RemoteException {
+        exigirLideranca();
+        return servico.processarTransferencia(idRequisicao, uidOrigem, uidDestino, valor);
+    }
+
+    @Override
     public boolean validarSessaoAtiva(String uid) throws RemoteException {
         exigirLideranca();
         return servico.validarSessaoAtiva(uid);

@@ -14,5 +14,14 @@ public interface IControleService extends Remote {
     RespostaOperacao autenticar(String uid, String senhaHash) throws RemoteException;
     RespostaOperacao encerrarSessao(String uid) throws RemoteException;
     RespostaOperacao processarTransferencia(String uidOrigem, String uidDestino, double valor) throws RemoteException;
+
+    /**
+     * Transferência idempotente: repetir a chamada com o mesmo idRequisicao nunca executa
+     * a operação duas vezes. O Gateway deve gerar um id por pedido do cliente e reutilizá-lo
+     * ao repetir a chamada após uma RemoteException.
+     */
+    RespostaOperacao processarTransferencia(String idRequisicao, String uidOrigem, String uidDestino, double valor)
+            throws RemoteException;
+
     boolean validarSessaoAtiva(String uid) throws RemoteException;
 }

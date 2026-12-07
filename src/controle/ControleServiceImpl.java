@@ -7,11 +7,13 @@ import java.rmi.RemoteException;
 import java.rmi.UnknownHostException;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 
 import common.Conta;
 import common.IControleService;
 import common.IDadosService;
 import common.RespostaOperacao;
+import common.Transacao;
 
 public class ControleServiceImpl implements IControleService {
 
@@ -113,6 +115,15 @@ public class ControleServiceImpl implements IControleService {
     @Override
     public RespostaOperacao processarTransferencia(String uidOrigem, String uidDestino, double valor)
             throws RemoteException {
+        return processarTransferencia(UUID.randomUUID().toString(), uidOrigem, uidDestino, valor);
+    }
+
+    @Override
+    public RespostaOperacao processarTransferencia(String idRequisicao, String uidOrigem, String uidDestino,
+                                                   double valor) throws RemoteException {
+        if (emBranco(idRequisicao)) {
+            return falha("Erro: Identificador da requisição é obrigatório.");
+        }
         if (emBranco(uidOrigem) || emBranco(uidDestino)) {
             return falha("Erro: Contas de origem e destino são obrigatórias.");
         }
@@ -139,6 +150,17 @@ public class ControleServiceImpl implements IControleService {
             if (!segundoTravado) {
                 return falha("Erro: Contas ocupadas por outra operação. Tente novamente.");
             }
+
+            // Define o desfecho de transferências interrompidas por queda antes de qualquer novo débito.
+            resolverPendentes(uidOrigem);
+            Requisicao anterior = estado.requisicao(idRequisicao);
+            if (anterior != null) {
+                if (!anterior.mesmaOperacao(uidOrigem, uidDestino, quantia) || !anterior.isConcluida()) {
+                    return falha("Erro: Identificador de requisição já utilizado em outra operação.");
+                }
+                return sucesso("Transferência realizada com sucesso.", null);
+            }
+
             Conta origem = comDados(true, dados -> dados.buscarContaPorUid(uidOrigem));
             Conta destino = comDados(true, dados -> dados.buscarContaPorUid(uidDestino));
             if (origem == null) {
@@ -150,18 +172,12 @@ public class ControleServiceImpl implements IControleService {
             if (origem.getSaldo() < quantia) {
                 return falha("Saldo insuficiente para a operação");
             }
-            // Escrita não idempotente: só é repetida se a chamada não chegou aos Dados.
-            boolean executada = comDados(false,
-                    dados -> dados.executarTransferenciaAtomica(uidOrigem, uidDestino, quantia));
-            if (!executada) {
-                return falha("Erro: Transferência recusada pela camada de Dados.");
-            }
-            return sucesso("Transferência realizada com sucesso.", null);
+            return executarTransferencia(idRequisicao, uidOrigem, uidDestino, quantia);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return falha("Erro: Operação interrompida.");
         } catch (RemoteException | RuntimeException e) {
-            return falha("Erro: Falha ao executar a transferência. Consulte o extrato antes de repetir.");
+            return falha("Erro: Não foi possível confirmar a transferência. Tente novamente.");
         } finally {
             if (segundoTravado) {
                 travas.unlock(segundoLock);
@@ -170,6 +186,59 @@ public class ControleServiceImpl implements IControleService {
                 travas.unlock(primeiroLock);
             }
         }
+    }
+
+    /** Registra a intenção, executa nos Dados e, se a resposta se perder, confere o extrato antes de repetir. */
+    private RespostaOperacao executarTransferencia(String id, String uidOrigem, String uidDestino, double quantia)
+            throws RemoteException {
+        for (int tentativa = 1; tentativa <= TENTATIVAS_DADOS; tentativa++) {
+            int posicao = comDados(true, dados -> dados.obterExtrato(uidOrigem)).size();
+            Requisicao requisicao = new Requisicao(id, uidOrigem, uidDestino, quantia, posicao, false);
+            estado.registrarRequisicao(requisicao);
+            try {
+                boolean executada = fonteDados.obter().executarTransferenciaAtomica(uidOrigem, uidDestino, quantia);
+                if (!executada) {
+                    estado.removerRequisicao(id);
+                    return falha("Erro: Transferência recusada pela camada de Dados.");
+                }
+                estado.registrarRequisicao(requisicao.comoConcluida());
+                return sucesso("Transferência realizada com sucesso.", null);
+            } catch (RemoteException e) {
+                fonteDados.invalidar();
+                pausar();
+                if (executadaNosDados(requisicao)) {
+                    estado.registrarRequisicao(requisicao.comoConcluida());
+                    return sucesso("Transferência realizada com sucesso.", null);
+                }
+            }
+        }
+        estado.removerRequisicao(id);
+        return falha("Erro: Camada de Dados indisponível. A transferência não foi realizada.");
+    }
+
+    private void resolverPendentes(String uidOrigem) throws RemoteException {
+        for (Requisicao pendente : estado.pendentesDaOrigem(uidOrigem)) {
+            if (executadaNosDados(pendente)) {
+                estado.registrarRequisicao(pendente.comoConcluida());
+            } else {
+                estado.removerRequisicao(pendente.getId());
+            }
+        }
+    }
+
+    /**
+     * Com as contas travadas, a transferência só pode ter sido gravada na posição do extrato
+     * da origem anotada na intenção.
+     */
+    private boolean executadaNosDados(Requisicao requisicao) throws RemoteException {
+        List<Transacao> extrato = comDados(true, dados -> dados.obterExtrato(requisicao.getUidOrigem()));
+        if (extrato == null || extrato.size() <= requisicao.getPosicaoExtrato()) {
+            return false;
+        }
+        Transacao gravada = extrato.get(requisicao.getPosicaoExtrato());
+        return Transacao.TRANSFERENCIA_ENVIADA.equals(gravada.getTipo())
+                && requisicao.getUidDestino().equals(gravada.getUidDestino())
+                && Math.abs(gravada.getValor() - requisicao.getValor()) < 0.005;
     }
 
     private boolean nomeJaCadastrado(String nome) throws RemoteException {

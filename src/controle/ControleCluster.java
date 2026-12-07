@@ -4,13 +4,16 @@ import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -18,6 +21,7 @@ import org.jgroups.Address;
 import org.jgroups.JChannel;
 import org.jgroups.MergeView;
 import org.jgroups.Receiver;
+import org.jgroups.StateTransferException;
 import org.jgroups.View;
 import org.jgroups.blocks.RequestOptions;
 import org.jgroups.blocks.ResponseMode;
@@ -30,6 +34,8 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
 
     private static final long TIMEOUT_REPLICACAO_MS = 5000;
     private static final long TIMEOUT_ESTADO_MS = 10000;
+    private static final int MAX_REQUISICOES = 10000;
+    private static final int TENTATIVAS_ESTADO = 3;
 
     private final String configuracao;
     private final String grupo;
@@ -39,6 +45,15 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
     private final Map<String, SessionInfo> sessoes = new ConcurrentHashMap<>();
     private final AtomicLong contadorUid = new AtomicLong();
     private final Object reservaUid = new Object();
+    // Guarda só as requisições mais recentes; as antigas já não são repetidas pelo Gateway.
+    private final Map<String, Requisicao> requisicoes = new LinkedHashMap<>() {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Requisicao> maisAntiga) {
+            return size() > MAX_REQUISICOES;
+        }
+    };
     private final ExecutorService avisos = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "controle-lideranca");
         t.setDaemon(true);
@@ -50,6 +65,7 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
     private Travas travas;
     private volatile View visao;
     private volatile boolean lider;
+    private volatile boolean sincronizado = true;
     private volatile Consumer<Boolean> ouvinteLideranca = l -> { };
 
     public ControleCluster(String configuracao, String grupo, String nomeNo, int tamanhoCluster) {
@@ -71,7 +87,15 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         despachante.setReceiver(this);
         travas = new TravasDistribuidas(canal);
         // Entra no grupo e já recebe o estado do coordenador, se houver um.
-        canal.connect(grupo, null, TIMEOUT_ESTADO_MS);
+        try {
+            canal.connect(grupo, null, TIMEOUT_ESTADO_MS);
+        } catch (StateTransferException e) {
+            sincronizado = false;
+            ressincronizar(null);
+            if (!sincronizado) {
+                throw e;
+            }
+        }
     }
 
     @Override
@@ -80,6 +104,10 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         if (canal != null) {
             canal.close();
         }
+    }
+
+    JChannel canal() {
+        return canal;
     }
 
     public boolean conectado() {
@@ -137,7 +165,49 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         }
     }
 
+    @Override
+    public Requisicao requisicao(String id) {
+        synchronized (requisicoes) {
+            return requisicoes.get(id);
+        }
+    }
+
+    @Override
+    public void registrarRequisicao(Requisicao requisicao) {
+        replicar("aplicarRequisicao", new Object[] {requisicao}, new Class<?>[] {Requisicao.class});
+    }
+
+    @Override
+    public void removerRequisicao(String id) {
+        replicar("apagarRequisicao", new Object[] {id}, new Class<?>[] {String.class});
+    }
+
+    @Override
+    public List<Requisicao> pendentesDaOrigem(String uidOrigem) {
+        List<Requisicao> pendentes = new ArrayList<>();
+        synchronized (requisicoes) {
+            for (Requisicao r : requisicoes.values()) {
+                if (!r.isConcluida() && r.getUidOrigem().equals(uidOrigem)) {
+                    pendentes.add(r);
+                }
+            }
+        }
+        return pendentes;
+    }
+
     // ---- Métodos invocados em todos os nós pelo RpcDispatcher ----
+
+    public void aplicarRequisicao(Requisicao requisicao) {
+        synchronized (requisicoes) {
+            requisicoes.put(requisicao.getId(), requisicao);
+        }
+    }
+
+    public void apagarRequisicao(String id) {
+        synchronized (requisicoes) {
+            requisicoes.remove(id);
+        }
+    }
 
     public void aplicarSessao(SessionInfo sessao) {
         sessoes.put(sessao.getUid(), sessao);
@@ -173,39 +243,74 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
     @Override
     public void viewAccepted(View novaVisao) {
         this.visao = novaVisao;
-        Address eu = canal.getAddress();
-        boolean souCoordenador = novaVisao.getMembers().get(0).equals(eu);
-        boolean temMaioria = novaVisao.size() >= maioria;
-        boolean eraLider = lider;
-        lider = souCoordenador && temMaioria;
-        System.out.println("[Controle " + nomeNo + "] visão " + novaVisao
-                + (lider ? " | coordenador" : "") + (temMaioria ? "" : " | SEM MAIORIA"));
-
-        if (novaVisao instanceof MergeView) {
-            ressincronizarAposMerge((MergeView) novaVisao, eu);
+        Address fonte = novaVisao instanceof MergeView ? fonteDoEstadoAposMerge((MergeView) novaVisao) : null;
+        if (fonte != null) {
+            sincronizado = false;
         }
-        if (lider || eraLider) {
-            boolean agora = lider;
-            avisos.execute(() -> ouvinteLideranca.accept(agora));
+        atualizarLideranca();
+        System.out.println("[Controle " + nomeNo + "] visão " + novaVisao
+                + (lider ? " | coordenador" : "") + (novaVisao.size() >= maioria ? "" : " | SEM MAIORIA"));
+        if (fonte != null) {
+            executar(() -> ressincronizar(fonte));
         }
     }
 
-    /** Após uma partição, quem estava fora do subgrupo do coordenador adota o estado dele. */
-    private void ressincronizarAposMerge(MergeView merge, Address eu) {
-        Address coordenador = merge.getMembers().get(0);
-        List<View> subgrupos = merge.getSubgroups();
-        for (View subgrupo : subgrupos) {
-            if (subgrupo.containsMember(coordenador) && subgrupo.containsMember(eu)) {
-                return;
+    /** Lidera quem é o primeiro da visão, enxerga a maioria e tem o estado em dia. */
+    private synchronized void atualizarLideranca() {
+        View atual = visao;
+        boolean eraLider = lider;
+        lider = atual != null && atual.getMembers().get(0).equals(canal.getAddress())
+                && atual.size() >= maioria && sincronizado;
+        if (lider || eraLider) {
+            boolean agora = lider;
+            executar(() -> ouvinteLideranca.accept(agora));
+        }
+    }
+
+    /**
+     * Após uma partição vale o estado do maior subgrupo, o único que pôde atender escritas.
+     * Retorna de quem este nó deve copiar o estado, ou null se ele já estava nesse subgrupo.
+     */
+    private Address fonteDoEstadoAposMerge(MergeView merge) {
+        View principal = null;
+        for (View subgrupo : merge.getSubgroups()) {
+            if (principal == null || subgrupo.size() > principal.size()
+                    || (subgrupo.size() == principal.size()
+                        && subgrupo.getCoord().compareTo(principal.getCoord()) < 0)) {
+                principal = subgrupo;
             }
         }
-        avisos.execute(() -> {
-            try {
-                canal.getState(coordenador, TIMEOUT_ESTADO_MS);
-            } catch (Exception e) {
-                System.err.println("[Controle " + nomeNo + "] falha ao ressincronizar após merge: " + e);
+        if (principal == null || principal.containsMember(canal.getAddress())) {
+            return null;
+        }
+        for (Address membro : principal.getMembers()) {
+            if (merge.containsMember(membro)) {
+                return membro;
             }
-        });
+        }
+        return null;
+    }
+
+    private void ressincronizar(Address fonte) {
+        for (int tentativa = 1; tentativa <= TENTATIVAS_ESTADO && !sincronizado; tentativa++) {
+            try {
+                canal.getState(fonte, TIMEOUT_ESTADO_MS);
+                sincronizado = true;
+                System.out.println("[Controle " + nomeNo + "] estado ressincronizado a partir de " + fonte);
+            } catch (Exception e) {
+                System.err.println("[Controle " + nomeNo + "] falha ao ressincronizar (tentativa " + tentativa
+                        + "): " + e);
+            }
+        }
+        atualizarLideranca();
+    }
+
+    private void executar(Runnable tarefa) {
+        try {
+            avisos.execute(tarefa);
+        } catch (RejectedExecutionException e) {
+            // Nó em encerramento.
+        }
     }
 
     @Override
@@ -213,6 +318,9 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         ObjectOutputStream out = new ObjectOutputStream(saida);
         out.writeObject(new HashMap<>(sessoes));
         out.writeLong(contadorUid.get());
+        synchronized (requisicoes) {
+            out.writeObject(new ArrayList<>(requisicoes.values()));
+        }
         out.flush();
     }
 
@@ -222,8 +330,15 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         ObjectInputStream in = new ObjectInputStream(entrada);
         Map<String, SessionInfo> recebidas = (Map<String, SessionInfo>) in.readObject();
         long contador = in.readLong();
+        List<Requisicao> recebidasRequisicoes = (List<Requisicao>) in.readObject();
         sessoes.clear();
         sessoes.putAll(recebidas);
         contadorUid.accumulateAndGet(contador, Math::max);
+        synchronized (requisicoes) {
+            requisicoes.clear();
+            for (Requisicao r : recebidasRequisicoes) {
+                requisicoes.put(r.getId(), r);
+            }
+        }
     }
 }
