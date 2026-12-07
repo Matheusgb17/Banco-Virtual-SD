@@ -35,6 +35,14 @@ bin/             Classes compiladas
 | Dados | Pendente |
 | Borda (cliente e Gateway) | Pendente |
 
+## Relatório
+
+O relatório técnico é escrito em conjunto no Google Docs:
+
+https://docs.google.com/document/d/1x5z5l3oAunEEb-cLAgW6srTCjy6NYjogezKjJ_pRmVA/edit
+
+Cada integrante preenche a seção da sua camada. Introdução, decisões de projeto e conclusão são fechadas em conjunto, depois que as três partes estiverem prontas.
+
 ## Requisitos
 
 - JDK 11 ou superior
