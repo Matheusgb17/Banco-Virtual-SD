@@ -1,0 +1,27 @@
+<!-- Pilha de protocolos do canal Controle (sessões, UIDs, travas e eleição). -->
+<config xmlns="urn:org:jgroups"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="urn:org:jgroups http://www.jgroups.org/schema/jgroups.xsd">
+    <UDP bind_addr="${jgroups.bind_addr:SITE_LOCAL}"
+         mcast_addr="${controle.mcast_addr:228.10.10.11}"
+         mcast_port="${controle.mcast_port:45611}"
+         ip_ttl="${jgroups.ip_ttl:2}"
+         thread_pool.min_threads="0"
+         thread_pool.max_threads="100"
+         thread_pool.keep_alive_time="30000"/>
+    <PING/>
+    <MERGE3 min_interval="5000" max_interval="15000"/>
+    <FD_SOCK/>
+    <FD_ALL3 timeout="6000" interval="2000"/>
+    <VERIFY_SUSPECT timeout="1000"/>
+    <BARRIER/>
+    <pbcast.NAKACK2 xmit_interval="500"/>
+    <UNICAST3 xmit_interval="500"/>
+    <pbcast.STABLE desired_avg_gossip="50000" max_bytes="4M"/>
+    <pbcast.GMS print_local_addr="false" join_timeout="1000"/>
+    <UFC max_credits="2M" min_threshold="0.4"/>
+    <MFC max_credits="2M" min_threshold="0.4"/>
+    <FRAG2 frag_size="60K"/>
+    <pbcast.STATE_TRANSFER/>
+    <CENTRAL_LOCK2/>
+</config>

@@ -1,2 +1,92 @@
-# Banco-Virtual-SD-
+# Banco Virtual SD
+
 Sistema distribuído de Banco Virtual (e-banking) em Java com arquitetura em 3 camadas, comunicação via RPC (RMI) e middleware JGroups — incluindo replicação de estado, ordenação total (SEQUENCER), quorum, travas distribuídas sem deadlock e tolerância a falhas.
+
+Trabalho da disciplina Sistemas Distribuídos I — IFMG Campus Formiga.
+
+## Arquitetura
+
+| Camada | Pacote | Responsabilidade | Nome no RMI Registry |
+|---|---|---|---|
+| Borda | `borda` | Cliente (CLI/GUI) e Gateway | `Banco` |
+| Controle | `controle` | Regras de negócio, sessões, UIDs, travas e eleição de coordenador | `Controle` |
+| Dados | `dados` | Contas e extratos replicados, quorum, ordenação total e persistência | `Dados` |
+
+O cliente fala com o Gateway, o Gateway com o coordenador do Controle e o Controle com o coordenador dos Dados, sempre por RMI. Dentro de cada camada os nós se replicam por um canal JGroups próprio.
+
+## Estrutura
+
+```
+src/common/      DTOs e interfaces RPC compartilhados entre as camadas
+src/common/mock/ Camada de Dados simulada em memória, para testes isolados
+src/controle/    Camada de Controle
+config/          Pilhas de protocolos JGroups (XML)
+lib/             Dependências (JGroups 5.3.24)
+bin/             Classes compiladas
+```
+
+## Situação
+
+| Camada | Estado |
+|---|---|
+| Contratos (`common`) | Pronto |
+| Controle | Pronto, validado com a camada de Dados simulada |
+| Dados | Pendente |
+| Borda (cliente e Gateway) | Pendente |
+
+## Requisitos
+
+- JDK 11 ou superior
+- Rede com multicast UDP habilitado entre os nós
+
+## Compilação
+
+```sh
+mkdir -p bin
+javac --release 11 -cp "lib/*" -d bin $(find src -name '*.java')
+```
+
+## Execução da camada de Controle
+
+Enquanto a camada de Dados não está integrada, suba a versão simulada. Ela cria o RMI Registry na porta informada, se ainda não existir.
+
+```sh
+java -cp "bin:lib/*" common.mock.DadosMockServer localhost 1099
+```
+
+Em seguida, um terminal para cada nó de Controle:
+
+```sh
+java -cp "bin:lib/*" controle.ControleNode Controle-1 3 localhost 1099
+java -cp "bin:lib/*" controle.ControleNode Controle-2 3 localhost 1099
+java -cp "bin:lib/*" controle.ControleNode Controle-3 3 localhost 1099
+```
+
+Argumentos de `ControleNode`, todos opcionais:
+
+| Posição | Significado | Padrão |
+|---|---|---|
+| 1 | Nome do nó | `Controle-<pid>` |
+| 2 | Tamanho do cluster, usado no cálculo da maioria | `3` |
+| 3 | Host do RMI Registry | `localhost` |
+| 4 | Porta do RMI Registry | `1099` |
+| 5 | Arquivo XML do JGroups | `config/jgroups-controle.xml` |
+
+Um nó só atende requisições quando é o coordenador do grupo e enxerga a maioria do cluster. Com tamanho 3, o primeiro nó passa a atender quando o segundo entra.
+
+Para testar em uma única máquina, acrescente `-Djava.net.preferIPv4Stack=true -Djgroups.bind_addr=127.0.0.1` ao comando `java`.
+
+## Camada de Controle
+
+- **Abertura de conta:** UID sequencial replicado entre os nós, saldo inicial de $1.000,00 e bloqueio de nome duplicado.
+- **Login e sessão:** tabela de sessões replicada; um novo login substitui a sessão anterior do mesmo UID.
+- **Transferência:** as duas contas são travadas em ordem crescente de UID e liberadas na ordem inversa, o que elimina deadlock em transferências cruzadas. As travas valem para todo o cluster (`CENTRAL_LOCK2`).
+- **Eleição:** o primeiro membro da visão do JGroups é o coordenador e publica o serviço `Controle` no RMI Registry. Quando ele cai, o próximo assume e refaz o registro.
+- **Sincronização:** um nó que entra no grupo recebe as sessões e o contador de UIDs do coordenador.
+
+## Convenções entre as camadas
+
+- A senha chega ao Controle já em SHA-256 (`common.util.Hash`); o cálculo é feito pelo Gateway.
+- Um nó de Controle que não é coordenador responde com `RemoteException`. O Gateway deve refazer o lookup de `Controle` e repetir a chamada.
+- `persistirConta` registra a transação de abertura no extrato da conta nova.
+- `montanteTotalBanco` vale `-1` quando a camada de Dados está indisponível.
