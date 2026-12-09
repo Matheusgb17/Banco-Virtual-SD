@@ -82,7 +82,7 @@ public class DadosEmMemoria {
     public List<Conta> listarTodasContas() {
         return new ArrayList<>(contas.values());
     }
-    
+
     // UPDATE
     public boolean atualizarConta(Conta conta) {
         if (conta == null || !contas.containsKey(conta.getUid())) {
@@ -90,6 +90,45 @@ public class DadosEmMemoria {
         }
         contas.put(conta.getUid(), conta);
         return true;
+    }
+
+    public synchronized boolean executarTransferenciaLocal(String uidOrigem, String uidDestino, double valor,
+                                                           String idTransacao, long timestamp) {
+        if (uidOrigem == null || uidDestino == null || uidOrigem.equals(uidDestino) || valor <= 0) {
+            return false;
+        }
+        Conta origem = contas.get(uidOrigem);
+        Conta destino = contas.get(uidDestino);
+        if (origem == null || destino == null || origem.getSaldo() < valor) {
+            return false;
+        }
+
+        // Snapshot para rollback em caso de exceção inesperada
+        double saldoAnteriorOrigem = origem.getSaldo();
+        double saldoAnteriorDestino = destino.getSaldo();
+
+        try {
+            Conta origemAtualizada = new Conta(
+                    origem.getUid(), origem.getNomeCliente(), origem.getSenhaHash(), saldoAnteriorOrigem - valor);
+            Conta destinoAtualizada = new Conta(
+                    destino.getUid(), destino.getNomeCliente(), destino.getSenhaHash(), saldoAnteriorDestino + valor);
+
+            contas.put(uidOrigem, origemAtualizada);
+            contas.put(uidDestino, destinoAtualizada);
+
+            registrarTransacao(uidOrigem, new Transacao(
+                    idTransacao, uidOrigem, uidDestino, valor, timestamp, "TRANSFERENCIA_ENVIADA"));
+            registrarTransacao(uidDestino, new Transacao(
+                    idTransacao, uidOrigem, uidDestino, valor, timestamp, "TRANSFERENCIA_RECEBIDA"));
+            return true;
+        } catch (Exception e) {
+            // Rollback local 
+            contas.put(uidOrigem, new Conta(
+                    origem.getUid(), origem.getNomeCliente(), origem.getSenhaHash(), saldoAnteriorOrigem));
+            contas.put(uidDestino, new Conta(
+                    destino.getUid(), destino.getNomeCliente(), destino.getSenhaHash(), saldoAnteriorDestino));
+            return false;
+        }
     }
 
     // DELETE

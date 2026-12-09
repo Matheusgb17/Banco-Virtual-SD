@@ -60,14 +60,13 @@ public class DadosServiceImpl implements IDadosService {
     @Override
     public boolean persistirConta(Conta conta) throws RemoteException {
         exigirLider();
-        if (conta == null || memoria.buscarPorUid(conta.getUid()) != null) {
+        if (conta == null || conta.getUid() == null || memoria.buscarPorUid(conta.getUid()) != null) {
             return false;
         }
         try {
-            canal.replicarInsercao(conta);
-            return true;
+            return canal.replicarInsercao(conta);
         } catch (Exception e) {
-            throw new RemoteException("Falha ao replicar criação de conta", e);
+            throw new RemoteException("Falha ao replicar criação de conta com quórum: " + e.getMessage(), e);
         }
     }
 
@@ -76,23 +75,16 @@ public class DadosServiceImpl implements IDadosService {
         exigirLider();
         Conta origem = memoria.buscarPorUid(uidOrigem);
         Conta destino = memoria.buscarPorUid(uidDestino);
-        if (origem == null || destino == null || valor <= 0 || origem.getSaldo() < valor) {
+        if (origem == null || destino == null || uidOrigem.equals(uidDestino) || valor <= 0 || origem.getSaldo() < valor) {
             return false;
         }
         try {
             String idTx = UUID.randomUUID().toString();
             long agora = System.currentTimeMillis();
 
-            Conta origemAtualizada = new Conta(origem.getUid(), origem.getNomeCliente(), origem.getSenhaHash(), origem.getSaldo() - valor);
-            Conta destinoAtualizada = new Conta(destino.getUid(), destino.getNomeCliente(), destino.getSenhaHash(), destino.getSaldo() + valor);
-
-            canal.replicarAtualizacao(origemAtualizada);
-            canal.replicarAtualizacao(destinoAtualizada);
-            canal.replicarTransacao(uidOrigem, new Transacao(idTx, uidOrigem, uidDestino, valor, agora, "TRANSFERENCIA_ENVIADA"));
-            canal.replicarTransacao(uidDestino, new Transacao(idTx, uidOrigem, uidDestino, valor, agora, "TRANSFERENCIA_RECEBIDA"));
-            return true;
+            return canal.replicarTransferenciaAtomica(uidOrigem, uidDestino, valor, idTx, agora);
         } catch (Exception e) {
-            throw new RemoteException("Falha ao replicar transferência", e);
+            throw new RemoteException("Falha ao executar transferência atômica com quórum: " + e.getMessage(), e);
         }
     }
 }
