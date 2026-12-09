@@ -2,6 +2,10 @@ package dados;
 
 import common.Conta;
 import common.Transacao;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import org.jgroups.JChannel;
 import org.jgroups.Message;
 import org.jgroups.ObjectMessage;
@@ -14,13 +18,28 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     private final String caminhoXml;
     private final String nomeNo;
+    private final int maioria;
     private final DadosEmMemoria bancoMemoria;
-    private JChannel canal;
+    private final ExecutorService avisos = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "dados-lideranca");
+        t.setDaemon(true);
+        return t;
+    });
 
-    public CanalDados(String caminhoXml, String nomeNo) {
+    private JChannel canal;
+    private volatile View visao;
+    private volatile boolean lider;
+    private volatile Consumer<Boolean> ouvinteLideranca = l -> {};
+
+    public CanalDados(String caminhoXml, String nomeNo, int tamanhoCluster) {
         this.caminhoXml = caminhoXml;
         this.nomeNo = nomeNo;
+        this.maioria = tamanhoCluster/ 2 + 1;
         this.bancoMemoria = new DadosEmMemoria();
+    }
+
+    public void aoMudarLideranca(Consumer<Boolean> ouvinte) {
+        this.ouvinteLideranca = ouvinte;
     }
 
     public void iniciar() throws Exception {
@@ -36,6 +55,15 @@ public class CanalDados implements Receiver, AutoCloseable {
         }
     }
 
+    public boolean lider() {
+        return lider;
+    }
+
+    public boolean temMaioria() {
+        View v = visao;
+        return v != null && v.size() >= maioria;
+    }
+    
     // ---- Métodos de Escrita Replicada (enviam via multicast ordenado pelo SEQUENCER) ----
 
     public void replicarInsercao(Conta conta) throws Exception {
@@ -62,7 +90,7 @@ public class CanalDados implements Receiver, AutoCloseable {
         canal.send(new ObjectMessage(null, operacao));
     }
 
-    // ---- Recebimento Ordenado e Aplicação no CRUD Local ----
+    // ---- Recebimento e view ----
 
     @Override
     public void receive(Message msg) {
@@ -74,24 +102,17 @@ public class CanalDados implements Receiver, AutoCloseable {
         OperacaoDados op = (OperacaoDados) payload;
         switch (op.getTipo()) {
             case INSERIR:
-                boolean inseriu = bancoMemoria.inserirConta(op.getConta());
-                System.out.println("[" + nomeNo + "][REPLICADO] INSERIR conta " + op.getUid()
-                        + " | Sucesso: " + inseriu + " | Total em memória: " + bancoMemoria.listarTodasContas().size());
+                bancoMemoria.inserirConta(op.getConta());
+                System.out.println("[" + nomeNo + "][REPLICADO] INSERIR conta " + op.getUid());
                 break;
-
             case ATUALIZAR:
-                boolean atualizou = bancoMemoria.atualizarConta(op.getConta());
-                System.out.println("[" + nomeNo + "][REPLICADO] ATUALIZAR conta " + op.getUid()
-                        + " | Novo saldo: " + (op.getConta() != null ? op.getConta().getSaldo() : "N/A")
-                        + " | Sucesso: " + atualizou);
+                bancoMemoria.atualizarConta(op.getConta());
+                System.out.println("[" + nomeNo + "][REPLICADO] ATUALIZAR conta " + op.getUid());
                 break;
-
             case REMOVER:
-                boolean removeu = bancoMemoria.removerConta(op.getUid());
-                System.out.println("[" + nomeNo + "][REPLICADO] REMOVER conta " + op.getUid()
-                        + " | Sucesso: " + removeu + " | Total em memória: " + bancoMemoria.listarTodasContas().size());
+                bancoMemoria.removerConta(op.getUid());
+                System.out.println("[" + nomeNo + "][REPLICADO] REMOVER conta " + op.getUid());
                 break;
-
             case REGISTRAR_TRANSACAO:
                 bancoMemoria.registrarTransacao(op.getUid(), op.getTransacao());
                 System.out.println("[" + nomeNo + "][REPLICADO] TRANSACAO na conta " + op.getUid());
@@ -101,10 +122,24 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     @Override
     public void viewAccepted(View novaView) {
+        this.visao = novaView;
+        boolean eraLider = lider;
+        lider = novaView != null
+                && !novaView.getMembers().isEmpty()
+                && novaView.getMembers().get(0).equals(canal.getAddress())
+                && novaView.size() >= maioria;
+
         System.out.println("[View JGroups - " + nomeNo + "] ID: " + novaView.getViewId()
-                + " | Total de membros: " + novaView.size()
-                + " | Membros: " + novaView.getMembers()
-                + " | Coordenador: " + novaView.getCoord());
+                + " | Membros (" + novaView.size() + "): " + novaView.getMembers()
+                + (lider ? " | COORDENADOR" : "")
+                + (novaView.size() >= maioria ? "" : " | SEM MAIORIA"));
+
+        if (lider || eraLider) {
+            boolean agora = lider;
+            try {
+                avisos.execute(() -> ouvinteLideranca.accept(agora));
+            } catch (RejectedExecutionException ignored) { }
+        }
     }
 
     public DadosEmMemoria getBancoMemoria() {
@@ -113,6 +148,7 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     @Override
     public void close() {
+        avisos.shutdownNow();
         if (canal != null && canal.isOpen()) {
             canal.close();
         }
