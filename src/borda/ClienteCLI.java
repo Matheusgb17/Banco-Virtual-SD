@@ -18,25 +18,30 @@ import common.IBancoGateway;
 import common.RespostaOperacao;
 import common.Transacao;
 
-/** Interface de linha de comando do cliente do banco. Fala apenas com o Gateway ("Banco"). */
+/**
+ * Cliente CLI (UC01). Só conhece o Gateway: transparência de localização.
+ * Lookup via Naming.lookup("//host:porta/Banco"); cada opção = uma chamada RPC síncrona.
+ * Reconexão: 5 tentativas a cada 3 s (UC01-FE01). Rodapé de auditoria (UC06).
+ * Estado local: só UID logado e último montante; a sessão real fica no Controle.
+ */
 public class ClienteCLI {
 
-    private static final int TENTATIVAS_RECONEXAO = 5;
-    private static final long ESPERA_RECONEXAO_MS = 3000;
+    private static final int TENTATIVAS_RECONEXAO = 5;   // UC01-FE01
+    private static final long ESPERA_RECONEXAO_MS = 3000; // UC01-FE01
     private static final String LINHA = "------------------------------------------------------------";
 
-    private final String url;
+    private final String url;            // //host:porta/Banco
     private final BufferedReader entrada;
-    private IBancoGateway gateway;
-    private String uidLogado;
-    private Double ultimoMontante;
+    private IBancoGateway gateway;       // stub; trocado a cada reconexão
+    private String uidLogado;            // null = deslogado
+    private Double ultimoMontante;       // null = ainda sem resposta
 
     public ClienteCLI(String host, int porta) {
         this.url = "//" + host + ":" + porta + "/" + IBancoGateway.NOME_RMI;
         this.entrada = new BufferedReader(new InputStreamReader(System.in, Charset.defaultCharset()));
     }
 
-    /** Uso: ClienteCLI [hostRegistro] [portaRegistro] */
+    /** Uso: ClienteCLI [hostRegistro] [portaRegistro] — padrão localhost 1099. */
     public static void main(String[] args) throws Exception {
         String host = args.length > 0 ? args[0] : "localhost";
         int porta = args.length > 1 ? Integer.parseInt(args[1]) : Registry.REGISTRY_PORT;
@@ -46,12 +51,13 @@ public class ClienteCLI {
     public void executar() throws IOException {
         System.out.println("=== Banco Virtual SD ===");
         System.out.println("Conectando ao Gateway em " + url + " ...");
-        if (!conectar() && !reconectar()) {
+        if (!conectar() && !reconectar()) { // primeira falha já usa o laço do FE01
             System.out.println("Não foi possível conectar ao Gateway. Encerrando.");
             return;
         }
         System.out.println("Conectado ao Gateway.");
 
+        // Deslogado → menu inicial; logado → menu da conta.
         boolean continuar = true;
         while (continuar) {
             continuar = uidLogado == null ? menuInicial() : menuConta();
@@ -59,7 +65,7 @@ public class ClienteCLI {
         System.out.println("Até logo!");
     }
 
-    // ---------------------------------------------------------------- menus
+    // ---------------------------------------------------------------- menus (UC01 c/d)
 
     private boolean menuInicial() throws IOException {
         System.out.println();
@@ -68,7 +74,7 @@ public class ClienteCLI {
         System.out.println(" 2) Login");
         System.out.println(" 0) Sair");
         String opcao = ler("Opção: ");
-        if (opcao == null) {
+        if (opcao == null) { // fim da entrada
             return false;
         }
         switch (opcao.trim()) {
@@ -135,11 +141,11 @@ public class ClienteCLI {
         if (nome == null || senha == null) {
             return;
         }
-        // Não repete automaticamente após reconexão: a conta pode já ter sido criada.
+        // Não repete após reconexão: a conta pode já ter sido criada.
         RespostaOperacao r = chamar(g -> g.criarConta(nome, senha), false);
         exibir(r);
         if (r != null && r.isSucesso() && r.getDados() != null) {
-            System.out.println("Guarde seu UID para fazer login: " + r.getDados());
+            System.out.println("Guarde seu UID para fazer login: " + r.getDados()); // dados = UID gerado
         }
     }
 
@@ -149,7 +155,7 @@ public class ClienteCLI {
         if (uid == null || senha == null) {
             return;
         }
-        RespostaOperacao r = chamar(g -> g.login(uid.trim(), senha), true);
+        RespostaOperacao r = chamar(g -> g.login(uid.trim(), senha), true); // hash é feito no Gateway
         exibir(r);
         if (r != null && r.isSucesso()) {
             uidLogado = uid.trim();
@@ -164,7 +170,7 @@ public class ClienteCLI {
 
     private void consultarSaldo() {
         RespostaOperacao r = chamar(g -> g.consultarSaldo(uidLogado), true);
-        if (r != null && r.isSucesso() && r.getDados() instanceof Number) {
+        if (r != null && r.isSucesso() && r.getDados() instanceof Number) { // dados vem como Object
             System.out.println("Saldo atual: " + moeda(((Number) r.getDados()).doubleValue()));
             atualizarMontante(r);
         } else {
@@ -178,7 +184,7 @@ public class ClienteCLI {
             exibir(r);
             return;
         }
-        List<?> extrato = (List<?>) r.getDados();
+        List<?> extrato = (List<?>) r.getDados(); // List<?> = tipo desconhecido; itens são Transacao
         SimpleDateFormat formato = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss");
         System.out.println("Extrato da conta " + uidLogado + ":");
         if (extrato.isEmpty()) {
@@ -200,7 +206,7 @@ public class ClienteCLI {
         exibir(r);
         if (r != null && r.isSucesso() && r.getDados() instanceof List) {
             for (Object item : (List<?>) r.getDados()) {
-                Conta c = (Conta) item;
+                Conta c = (Conta) item; // só UID e nome
                 System.out.println("  UID " + c.getUid() + "  " + c.getNomeCliente());
             }
         }
@@ -224,7 +230,8 @@ public class ClienteCLI {
             System.out.println("Transferência cancelada.");
             return;
         }
-        // Não repete após reconexão: o Gateway geraria um novo id e poderia transferir duas vezes.
+        // Não repete após reconexão: o Gateway geraria um novo UUID e poderia transferir 2×.
+        // As repetições seguras (mesmo UUID) já acontecem dentro do Gateway.
         exibir(chamar(g -> g.requisitarTransferencia(uidLogado, destino.trim(), valor), false));
     }
 
@@ -236,8 +243,8 @@ public class ClienteCLI {
     }
 
     /**
-     * Executa a chamada no Gateway. Se a conexão cair, tenta reconectar (FE01) e,
-     * quando a operação é segura de repetir, refaz a chamada.
+     * RemoteException aqui = o próprio Gateway caiu (ele não repassa falhas do Controle/Dados).
+     * Reconecta e repete só se a operação for segura (leitura, login, logout).
      */
     private RespostaOperacao chamar(Chamada chamada, boolean repetivel) {
         try {
@@ -262,8 +269,8 @@ public class ClienteCLI {
     }
 
     /**
-     * Faz o lookup e confirma que o stub responde: após uma queda, o registro pode
-     * ainda guardar o stub do Gateway antigo até que o novo faça o rebind.
+     * Lookup + chamada de teste. Necessário porque, após a queda, o Registry ainda guarda
+     * o stub do Gateway morto até o novo fazer rebind (problema visto nos testes).
      */
     private boolean conectar() {
         try {
@@ -276,6 +283,7 @@ public class ClienteCLI {
         }
     }
 
+    /** UC01-FE01 (mensagem do documento) e UC06-d (stub reobtido após reinício do Gateway). */
     private boolean reconectar() {
         for (int tentativa = 1; tentativa <= TENTATIVAS_RECONEXAO; tentativa++) {
             System.out.println("Conexão perdida com o Gateway. Tentando reconectar em 3s... (tentativa "
@@ -294,7 +302,7 @@ public class ClienteCLI {
         return false;
     }
 
-    // ---------------------------------------------------------------- exibição
+    // ---------------------------------------------------------------- exibição e auditoria (UC06)
 
     private void exibir(RespostaOperacao r) {
         if (r == null) {
@@ -305,16 +313,18 @@ public class ClienteCLI {
         }
         atualizarMontante(r);
         if (!r.isSucesso() && GatewayServiceImpl.MSG_SESSAO_INVALIDA.equals(r.getMensagem())) {
-            uidLogado = null;
+            uidLogado = null; // sessão perdida no servidor: volta ao menu inicial
         }
     }
 
+    /** UC06-b: toda resposta traz montanteTotalBanco; o rodapé atualiza sem chamada extra. */
     private void atualizarMontante(RespostaOperacao r) {
         if (r != null) {
             ultimoMontante = r.getMontanteTotalBanco();
         }
     }
 
+    /** UC06-c: formato exigido. Deve ser nº de contas × $1.000; -1 = Dados fora do ar. */
     private void rodape() {
         System.out.println(LINHA);
         String valor;
@@ -342,6 +352,7 @@ public class ClienteCLI {
         }
     }
 
+    /** $1000.00, como no exemplo do UC06. */
     private static String moeda(double valor) {
         return String.format(Locale.US, "$%.2f", valor);
     }
@@ -363,6 +374,7 @@ public class ClienteCLI {
         return entrada.readLine();
     }
 
+    /** Esconde a senha em console real; no IntelliJ (console null) lê normal. */
     private String lerSenha(String rotulo) throws IOException {
         Console console = System.console();
         if (console != null) {

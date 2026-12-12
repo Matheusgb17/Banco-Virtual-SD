@@ -20,14 +20,22 @@ import common.Transacao;
 import common.util.Hash;
 
 /**
- * Gateway: recebe as chamadas do cliente e as encaminha ao coordenador do Controle
- * (operações de escrita e sessão) ou aos Dados (consultas, após validar a sessão no Controle).
+ * Gateway (serviço "Banco"): único ponto de entrada do cliente.
+ *
+ *   Cliente ─RMI─► Gateway ─RMI─► Controle (escritas e sessão)
+ *                         └─RMI─► Dados    (consultas, após validar sessão no Controle — UC05)
+ *
+ * Tolerância a falhas: RemoteException → descarta stub → novo lookup → repete (UC06/UC13).
+ * Nunca lança RemoteException ao cliente: falha do Controle/Dados vira resposta de erro;
+ * assim o cliente só reconecta quando o problema é o próprio Gateway.
+ * Sem estado por cliente: várias threads do RMI atendem em paralelo sem synchronized.
  */
 public class GatewayServiceImpl implements IBancoGateway {
 
-    static final double MONTANTE_INDISPONIVEL = -1.0;
+    static final double MONTANTE_INDISPONIVEL = -1.0; // convenção entre camadas: Dados fora do ar
     static final String MSG_SESSAO_INVALIDA = "Erro: Sessão inválida ou expirada. Faça login novamente.";
 
+    // 8 × 1 s ≈ tempo do JGroups detectar a queda (FD_ALL3 = 6 s) e o novo coordenador fazer rebind.
     private static final int TENTATIVAS = 8;
     private static final int TENTATIVAS_TRANSFERENCIA = 3;
     private static final String MSG_TRANSFERENCIA_INCERTA = "Não foi possível confirmar a transferência";
@@ -49,17 +57,21 @@ public class GatewayServiceImpl implements IBancoGateway {
 
     // ---------------------------------------------------------------- operações
 
+    /** UC02: Controle gera UID, bloqueia nome duplicado e cria a conta com $1.000. */
     @Override
     public RespostaOperacao criarConta(String nome, String senha) {
         log("criarConta nome=" + nome);
         if (emBranco(nome) || emBranco(senha)) {
             return falha("Erro: Nome e senha são obrigatórios.");
         }
+        // Hash no Gateway (README); Controle/Dados só guardam o hash.
+        // Cliente→Gateway vai em texto: RMI não criptografa (precisaria de SSL/TLS).
         String senhaHash = Hash.sha256(senha);
-        // Não é idempotente: só repete se a chamada com certeza não foi executada.
+        // Não idempotente: só repete se com certeza não executou.
         return viaControle(false, c -> c.processarAberturaConta(nome, senhaHash));
     }
 
+    /** UC03: Controle confere o hash e registra a sessão (replicada no cluster). */
     @Override
     public RespostaOperacao login(String uid, String senha) {
         log("login uid=" + uid);
@@ -76,6 +88,7 @@ public class GatewayServiceImpl implements IBancoGateway {
         return viaControle(true, c -> c.encerrarSessao(uid));
     }
 
+    /** UC05: valida sessão no Controle, lê nos Dados. */
     @Override
     public RespostaOperacao consultarSaldo(String uid) {
         log("consultarSaldo uid=" + uid);
@@ -84,13 +97,14 @@ public class GatewayServiceImpl implements IBancoGateway {
             return semSessao;
         }
         try {
-            double saldo = comServico(dados, true, d -> d.obterSaldo(uid));
+            double saldo = comServico(dados, true, d -> d.obterSaldo(uid)); // leitura: pode repetir
             return sucesso("Saldo consultado.", saldo);
         } catch (RemoteException e) {
             return falha("Erro: Camada de Dados indisponível no momento. Tente novamente.");
         }
     }
 
+    /** UC05: extrato na ordem em que as transações foram aplicadas. */
     @Override
     public RespostaOperacao consultarExtrato(String uid) {
         log("consultarExtrato uid=" + uid);
@@ -100,12 +114,14 @@ public class GatewayServiceImpl implements IBancoGateway {
         }
         try {
             List<Transacao> extrato = comServico(dados, true, d -> d.obterExtrato(uid));
+            // ArrayList é Serializable: garante que a lista volta pelo RMI.
             return sucesso("Extrato consultado.", extrato == null ? new ArrayList<Transacao>() : new ArrayList<>(extrato));
         } catch (RemoteException e) {
             return falha("Erro: Camada de Dados indisponível no momento. Tente novamente.");
         }
     }
 
+    /** UC05: busca por trecho do nome, para achar o UID de destino. */
     @Override
     public RespostaOperacao pesquisarCliente(String nome) {
         log("pesquisarCliente nome=" + nome);
@@ -114,7 +130,7 @@ public class GatewayServiceImpl implements IBancoGateway {
         }
         try {
             List<Conta> encontradas = comServico(dados, true, d -> d.buscarContaPorNome(nome.trim()));
-            // O cliente só precisa de UID e nome: nunca devolve hash de senha nem saldo de terceiros.
+            // Segurança: devolve só UID e nome (sem hash de senha nem saldo de terceiros).
             ArrayList<Conta> publicas = new ArrayList<>();
             if (encontradas != null) {
                 for (Conta c : encontradas) {
@@ -128,15 +144,20 @@ public class GatewayServiceImpl implements IBancoGateway {
         }
     }
 
+    /**
+     * UC07 com execução única: um UUID por pedido, o MESMO em todas as repetições.
+     * O Controle reconhece o id repetido e não transfere de novo (idempotência).
+     * Travas e saldo ficam no Controle.
+     */
     @Override
     public RespostaOperacao requisitarTransferencia(String uidOrigem, String uidDestino, double valor) {
         log("requisitarTransferencia " + uidOrigem + " -> " + uidDestino + " valor=" + valor);
-        // Um id por pedido do cliente: repetir com o mesmo id nunca transfere duas vezes.
         String idRequisicao = UUID.randomUUID().toString();
         RespostaOperacao resposta = null;
         for (int tentativa = 1; tentativa <= TENTATIVAS_TRANSFERENCIA; tentativa++) {
             resposta = viaControle(true, c -> c.processarTransferencia(idRequisicao, uidOrigem, uidDestino, valor));
             String msg = resposta.getMensagem();
+            // Para no sucesso ou em erro definitivo (saldo, conta...); só repete se o desfecho é incerto.
             if (resposta.isSucesso() || msg == null || !msg.contains(MSG_TRANSFERENCIA_INCERTA)) {
                 return resposta;
             }
@@ -146,6 +167,7 @@ public class GatewayServiceImpl implements IBancoGateway {
         return resposta;
     }
 
+    /** UC06: soma dos saldos; deve ser sempre nº de contas × $1.000. */
     @Override
     public RespostaOperacao obterMontanteTotal() {
         double montante = montanteTotal();
@@ -157,11 +179,13 @@ public class GatewayServiceImpl implements IBancoGateway {
 
     // ---------------------------------------------------------------- infraestrutura
 
+    /** Operação passada como lambda. S = serviço, T = tipo do retorno. */
     @FunctionalInterface
     private interface Chamada<S, T> {
         T executar(S servico) throws RemoteException;
     }
 
+    /** Chama o Controle; falha total vira resposta de erro. */
     private RespostaOperacao viaControle(boolean repetivel, Chamada<IControleService, RespostaOperacao> chamada) {
         try {
             RespostaOperacao resposta = comServico(controle, repetivel, chamada);
@@ -171,6 +195,7 @@ public class GatewayServiceImpl implements IBancoGateway {
         }
     }
 
+    /** null = sessão ok; senão, a resposta de erro. */
     private RespostaOperacao exigirSessao(String uid) {
         if (emBranco(uid)) {
             return falha(MSG_SESSAO_INVALIDA);
@@ -186,8 +211,9 @@ public class GatewayServiceImpl implements IBancoGateway {
     }
 
     /**
-     * Executa a chamada no serviço; em falha descarta o stub, refaz o lookup e repete.
-     * Chamadas não repetíveis só são repetidas quando com certeza não chegaram a executar.
+     * Núcleo da tolerância a falhas: chama; se falhar, invalida o stub, espera 1 s,
+     * faz lookup novo (pega o novo coordenador) e repete, até TENTATIVAS vezes.
+     * repetivel = operação idempotente; se não for, só repete quando naoExecutada().
      */
     private <S extends Remote, T> T comServico(ReferenciaRemota<S> ref, boolean repetivel, Chamada<S, T> chamada)
             throws RemoteException {
@@ -197,7 +223,7 @@ public class GatewayServiceImpl implements IBancoGateway {
             try {
                 servico = ref.obter();
             } catch (RemoteException e) {
-                ultima = e;
+                ultima = e; // Registry fora ou serviço ainda não publicado
                 log("lookup de \"" + ref.nome() + "\" falhou (" + tentativa + "/" + TENTATIVAS + "): " + e.getMessage());
                 pausar();
                 continue;
@@ -207,10 +233,11 @@ public class GatewayServiceImpl implements IBancoGateway {
             } catch (RemoteException e) {
                 ultima = e;
                 ref.invalidar();
+                // Log que mostra a migração para o novo coordenador (UC13).
                 log("falha ao chamar \"" + ref.nome() + "\" (" + tentativa + "/" + TENTATIVAS + "): "
                         + causaRaiz(e) + "; refazendo lookup");
                 if (!repetivel && !naoExecutada(e)) {
-                    break;
+                    break; // pode ter executado: repetir é perigoso
                 }
                 pausar();
             }
@@ -219,8 +246,10 @@ public class GatewayServiceImpl implements IBancoGateway {
     }
 
     /**
-     * Falhas em que o método remoto não chegou a ser executado: conexão recusada ou
-     * nó de Controle que não é coordenador (lança RemoteException, que chega como ServerException).
+     * Falhas em que a chamada com certeza NÃO executou:
+     * Connect/ConnectIO/UnknownHost = nem conectou; NoSuchObject = objeto remoto não existe;
+     * ServerException = nó do Controle que não é coordenador recusou antes de executar.
+     * Timeout ou conexão cortada no meio não entram: pode ter executado.
      */
     private static boolean naoExecutada(RemoteException e) {
         return e instanceof ConnectException || e instanceof ConnectIOException
@@ -228,6 +257,7 @@ public class GatewayServiceImpl implements IBancoGateway {
                 || e instanceof ServerException;
     }
 
+    /** Montante para o rodapé; vai em toda resposta. 2 tentativas rápidas para não atrasar. */
     private double montanteTotal() {
         for (int tentativa = 1; tentativa <= 2; tentativa++) {
             try {
@@ -251,10 +281,11 @@ public class GatewayServiceImpl implements IBancoGateway {
         try {
             Thread.sleep(esperaEntreTentativasMs);
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            Thread.currentThread().interrupt(); // preserva o sinal de interrupção
         }
     }
 
+    /** Causa mais interna da exceção, para o log. */
     private static String causaRaiz(Throwable e) {
         Throwable t = e;
         while (t.getCause() != null) {

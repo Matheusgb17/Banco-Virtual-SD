@@ -6,13 +6,19 @@ import java.rmi.Remote;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 
-/** Stub de um serviço do RMI Registry, guardado até a próxima falha de comunicação. */
+/**
+ * Stub de um serviço remoto (Controle ou Dados) em cache.
+ * Em falha: invalidar() → próximo obter() faz lookup novo → pega o stub do novo coordenador.
+ * Generics <S extends Remote>: a mesma classe serve para qualquer interface RMI.
+ */
 final class ReferenciaRemota<S extends Remote> {
 
-    private final String host;
-    private final int porta;
-    private final String nome;
-    private final Class<S> tipo;
+    private final String host;      // máquina do RMI Registry
+    private final int porta;        // porta do Registry (padrão 1099)
+    private final String nome;      // "Controle" ou "Dados"
+    private final Class<S> tipo;    // para converter o resultado do lookup com segurança
+
+    // volatile: várias threads do RMI usam o Gateway; todas precisam ver o stub invalidado.
     private volatile S stub;
 
     ReferenciaRemota(String host, int porta, String nome, Class<S> tipo) {
@@ -26,12 +32,14 @@ final class ReferenciaRemota<S extends Remote> {
         return nome;
     }
 
+    /** Usa o stub em cache ou faz lookup no Registry. */
     S obter() throws RemoteException {
         S atual = stub;
         if (atual == null) {
             try {
                 atual = tipo.cast(LocateRegistry.getRegistry(host, porta).lookup(nome));
             } catch (NotBoundException e) {
+                // Ninguém publicou ainda (eleição em andamento). ConnectException = "não executou, pode repetir".
                 throw new ConnectException("Serviço \"" + nome + "\" ainda não registrado.");
             }
             stub = atual;
@@ -39,7 +47,7 @@ final class ReferenciaRemota<S extends Remote> {
         return atual;
     }
 
-    /** Descarta o stub para que o próximo uso refaça o lookup. */
+    /** Descarta o stub após falha: o nó pode ter caído ou deixado de ser coordenador. */
     void invalidar() {
         stub = null;
     }
