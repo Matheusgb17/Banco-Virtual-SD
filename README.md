@@ -20,6 +20,7 @@ O cliente fala com o Gateway, o Gateway com o coordenador do Controle e o Contro
 src/common/      DTOs e interfaces RPC compartilhados entre as camadas
 src/common/mock/ Camada de Dados simulada em memória, para testes isolados
 src/common/rmi/  Servidor de nomes (RMI Registry) e utilitários de publicação
+src/borda/       Gateway (serviço "Banco") e cliente CLI
 src/controle/    Camada de Controle
 config/          Pilhas de protocolos JGroups (XML)
 lib/             Dependências (JGroups 5.3.24)
@@ -33,7 +34,7 @@ bin/             Classes compiladas
 | Contratos (`common`) | Pronto |
 | Controle | Pronto, validado com a camada de Dados simulada |
 | Dados | Pendente |
-| Borda (cliente e Gateway) | Pendente |
+| Borda (cliente e Gateway) | UC01 pronto (cliente CLI e Gateway), validado com o Controle real e a camada de Dados simulada |
 
 ## Relatório
 
@@ -94,6 +95,25 @@ Para testar em uma única máquina, acrescente `-Djava.net.preferIPv4Stack=true 
 ### Nós em máquinas diferentes
 
 O RMI Registry padrão recusa registros vindos de outro host. Por isso o `ServidorNomes` roda na máquina do registro e faz o registro em nome dos nós remotos; `common.rmi.Publicador.publicar(...)` escolhe o caminho automaticamente. Nos demais nós basta informar o IP dessa máquina no lugar de `localhost`. Cada processo anuncia nos stubs o endereço da interface de rede que alcança o registro; para forçar outro, use `-Djava.rmi.server.hostname=<ip>`.
+
+## Execução da Borda (Gateway e cliente)
+
+Com o servidor de nomes, os Dados e o Controle no ar, suba o Gateway e quantos clientes quiser:
+
+```sh
+java -cp "bin:lib/*" borda.GatewayNode localhost 1099
+java -cp "bin:lib/*" borda.ClienteCLI localhost 1099
+```
+
+Os dois aceitam `[hostRegistro] [portaRegistro]`, com padrão `localhost 1099`.
+
+## Camada de Borda
+
+- **Gateway (`Banco`):** calcula o SHA-256 da senha e encaminha abertura de conta, login, logout e transferência ao coordenador do Controle. Saldo e extrato são lidos dos Dados depois de `validarSessaoAtiva` no Controle; a pesquisa por nome devolve só UID e nome.
+- **Lookup refeito:** em uma `RemoteException` o Gateway descarta o stub, refaz o lookup e repete (até 8 vezes, 1 s entre elas). A abertura de conta só é repetida quando a chamada com certeza não executou.
+- **Transferência:** um UUID por pedido do cliente, reaproveitado em todas as repetições.
+- **Cliente CLI:** menu inicial (criar conta, login, sair) e menu da conta (saldo, extrato, pesquisa, transferência, auditoria, logout), com o rodapé `[AUDITORIA] Montante Total Circulante no Banco`.
+- **Reconexão:** se o Gateway cair, o cliente tenta 5 vezes, a cada 3 s, e confirma o novo stub com uma chamada antes de usá-lo. Consultas são repetidas sozinhas; abertura de conta e transferência não, para não executarem duas vezes.
 
 ## Camada de Controle
 
