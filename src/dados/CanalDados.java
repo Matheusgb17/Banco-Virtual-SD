@@ -2,6 +2,10 @@ package dados;
 
 import common.Conta;
 import common.Transacao;
+import java.io.InputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -24,6 +28,7 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     private static final String NOME_CLUSTER = "DadosCluster";
     private static final long TIMEOUT_QUORUM_MS = 5000;
+    private static final long TIMEOUT_ESTADO_MS = 10000;
 
     private final String caminhoXml;
     private final String nomeNo;
@@ -59,7 +64,7 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     public void iniciar() throws Exception {
         try {
-            // 1. Recupera estado salvo em disco antes de ingressar no cluster (UC10)
+            // Restaura o último snapshot íntegro salvo em disco antes de ingressar no grupo
             EstadoDados estadoDisco = persistencia.carregar();
             if (estadoDisco != null) {
                 bancoMemoria.restaurarSnapshot(estadoDisco);
@@ -70,11 +75,19 @@ public class CanalDados implements Receiver, AutoCloseable {
             canal.setName(nomeNo);
             despachante = new RpcDispatcher(canal, this).setReceiver(this);
             canal.connect(NOME_CLUSTER);
+
+            // Solicita o estado atualizado ao coordenador caso já existam membros ativos
+            View visaoAtual = canal.getView();
+            if (visaoAtual != null && visaoAtual.size() > 1) {
+                System.out.println("[" + nomeNo + "][STATE TRANSFER] Solicitando snapshot atualizado ao coordenador...");
+                canal.getState(null, TIMEOUT_ESTADO_MS);
+            }
+
             System.out.println("[" + nomeNo + "] Conectado ao cluster '" + NOME_CLUSTER
                     + "' (Quórum exigido: " + maioria + "/" + tamanhoCluster
                     + " | Versão local: " + bancoMemoria.getVersaoEstado() + ").");
         } catch (Exception e) {
-            System.err.println("[FE01 - ERRO DE INICIALIZAÇÃO] Falha ao carregar XML ou iniciar canal JGroups: " + e.getMessage());
+            System.err.println("[FE01 - ERRO DE INICIALIZAÇÃO] Falha ao iniciar canal ou transferir estado: " + e.getMessage());
             throw e;
         }
     }
@@ -88,7 +101,45 @@ public class CanalDados implements Receiver, AutoCloseable {
         return v != null && v.size() >= maioria;
     }
 
-    // ---- Métodos de Escrita com Quórum de Maioria (UC09) ----
+    // Serializa o snapshot atual em memória para envio a nós ingressantes
+    @Override
+    public void getState(OutputStream output) throws Exception {
+        EstadoDados snapshot = bancoMemoria.gerarSnapshot();
+        try (ObjectOutputStream oos = new ObjectOutputStream(output)) {
+            oos.writeObject(snapshot);
+            oos.flush();
+        }
+        System.out.println("[" + nomeNo + "][STATE TRANSFER] Snapshot enviado | Versão: "
+                + snapshot.getVersaoEstado() + " | Contas: " + snapshot.getContas().size());
+    }
+
+    // Valida integridade (CRC32) e aplica o snapshot recebido do coordenador
+    @Override
+    public void setState(InputStream input) throws Exception {
+        try (ObjectInputStream ois = new ObjectInputStream(input)) {
+            Object obj = ois.readObject();
+            if (!(obj instanceof EstadoDados)) {
+                throw new IllegalStateException("Objeto de estado inválido recebido no setState.");
+            }
+            EstadoDados snapshotRecebido = (EstadoDados) obj;
+            if (!snapshotRecebido.integro()) {
+                throw new IllegalStateException("Checksum CRC32 inválido no estado transferido.");
+            }
+
+            long versaoAnterior = bancoMemoria.getVersaoEstado();
+            if (snapshotRecebido.getVersaoEstado() >= versaoAnterior) {
+                bancoMemoria.restaurarSnapshot(snapshotRecebido);
+                persistencia.salvar(snapshotRecebido);
+                System.out.println("[" + nomeNo + "][STATE TRANSFER] Estado aplicado com sucesso | Versão: "
+                        + versaoAnterior + " -> " + snapshotRecebido.getVersaoEstado()
+                        + " | Contas: " + snapshotRecebido.getContas().size());
+            } else {
+                System.out.println("[" + nomeNo + "][STATE TRANSFER] Snapshot local já está mais recente (versão "
+                        + versaoAnterior + " > " + snapshotRecebido.getVersaoEstado() + ").");
+            }
+        }
+    }
+
 
     public boolean replicarInsercao(Conta conta) throws Exception {
         return replicarComQuorum(OperacaoDados.inserir(conta));
@@ -112,6 +163,7 @@ public class CanalDados implements Receiver, AutoCloseable {
                 OperacaoDados.transferir(uidOrigem, uidDestino, valor, idTransacao, timestamp));
     }
 
+    // Bloqueia até atingir confirmação de maioria (N/2 + 1) ou estourar o timeout
     private boolean replicarComQuorum(OperacaoDados operacao) throws Exception {
         if (canal == null || !canal.isConnected() || despachante == null) {
             throw new IllegalStateException("Canal JGroups não está conectado.");
@@ -159,8 +211,7 @@ public class CanalDados implements Receiver, AutoCloseable {
         return quorumAtingido;
     }
 
-    // ---- Método invocado remotamente pelo RpcDispatcher em TODAS as réplicas ----
-
+    // Invocado via RPC pelo SEQUENCER em ordem global idêntica em todas as réplicas
     public boolean aplicarOperacao(OperacaoDados op) {
         boolean sucesso = false;
         switch (op.getTipo()) {
@@ -199,8 +250,7 @@ public class CanalDados implements Receiver, AutoCloseable {
         return sucesso;
     }
 
-    // ---- Receiver (View) ----
-
+    // Define o coordenador como o primeiro membro da visão, desde que haja maioria ativa
     @Override
     public void viewAccepted(View novaView) {
         this.visao = novaView;
