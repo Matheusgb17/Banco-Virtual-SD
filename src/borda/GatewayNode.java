@@ -2,10 +2,15 @@ package borda;
 
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.rmi.NotBoundException;
+import java.rmi.Remote;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import common.IBancoGateway;
 import common.rmi.EnderecoLocal;
@@ -39,8 +44,34 @@ public final class GatewayNode {
         Publicador.publicar(registro, IBancoGateway.NOME_RMI, stub);
         System.out.println("[Gateway] serviço \"" + IBancoGateway.NOME_RMI + "\" publicado em " + host + ":" + porta);
 
+        // Se o Registry reiniciar, perde o "Banco": confere a cada 2 s e publica de novo.
+        ScheduledExecutorService republicador = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "gateway-republicador");
+            t.setDaemon(true);
+            return t;
+        });
+        republicador.scheduleWithFixedDelay(() -> republicar(host, porta, stub), 2, 2, TimeUnit.SECONDS);
+
         // Mantém o processo vivo; as chamadas rodam em threads do RMI.
         Thread.currentThread().join();
+    }
+
+    private static void republicar(String host, int porta, IBancoGateway stub) {
+        try {
+            Registry registro = LocateRegistry.getRegistry(host, porta);
+            Remote atual = null;
+            try {
+                atual = registro.lookup(IBancoGateway.NOME_RMI);
+            } catch (NotBoundException e) {
+                // não publicado: cai no rebind abaixo
+            }
+            if (!stub.equals(atual)) {
+                Publicador.publicar(localizarRegistro(host, porta), IBancoGateway.NOME_RMI, stub);
+                System.out.println("[Gateway] serviço \"" + IBancoGateway.NOME_RMI + "\" publicado novamente");
+            }
+        } catch (Exception e) {
+            System.err.println("[Gateway] Registry indisponível: " + e.getMessage());
+        }
     }
 
     /** Usa o Registry existente ou cria um, se for nesta máquina. */

@@ -40,6 +40,15 @@ public class GatewayServiceImpl implements IBancoGateway {
     private static final int TENTATIVAS_TRANSFERENCIA = 3;
     private static final String MSG_TRANSFERENCIA_INCERTA = "Não foi possível confirmar a transferência";
 
+    // Auditoria (UC06-FE01).
+    static final String PREFIXO_DIVERGENCIA = "[DIVERGÊNCIA]";
+    static final String VERMELHO = "\u001B[31m"; // código ANSI de cor no terminal
+    static final String NORMAL = "\u001B[0m";
+    private static final double DEPOSITO_INICIAL = 1000.0;
+    private static final long PRIMEIRO_UID = 1001;      // Controle gera 1000 + contador
+    private static final int LACUNAS_TOLERADAS = 10;
+    private static final int CONFERENCIAS_AUDITORIA = 3;
+
     private final ReferenciaRemota<IControleService> controle;
     private final ReferenciaRemota<IDadosService> dados;
     private volatile long esperaEntreTentativasMs = 1000;
@@ -167,14 +176,65 @@ public class GatewayServiceImpl implements IBancoGateway {
         return resposta;
     }
 
-    /** UC06: soma dos saldos; deve ser sempre nº de contas × $1.000. */
+    /**
+     * UC06: soma dos saldos; deve ser sempre nº de contas × $1.000 (transferência não cria nem some dinheiro).
+     * UC06-FE01: se divergir, responde com PREFIXO_DIVERGENCIA (cliente mostra em vermelho) e loga aqui.
+     */
     @Override
     public RespostaOperacao obterMontanteTotal() {
         double montante = montanteTotal();
         if (montante < 0) {
             return new RespostaOperacao(false, "Erro: Camada de Dados indisponível no momento.", null, montante);
         }
+        // Uma transferência em andamento pode aparecer pela metade numa leitura:
+        // só é divergência se persistir em todas as conferências.
+        for (int conferencia = 1; conferencia <= CONFERENCIAS_AUDITORIA; conferencia++) {
+            Integer contas = contarContas();
+            if (contas == null) {
+                break; // Dados oscilou: não dá para auditar agora
+            }
+            double esperado = contas * DEPOSITO_INICIAL;
+            if (Math.abs(montante - esperado) < 0.005) {
+                return new RespostaOperacao(true, "Montante total consultado.", montante, montante);
+            }
+            if (conferencia == CONFERENCIAS_AUDITORIA) {
+                String msg = PREFIXO_DIVERGENCIA + " Montante " + moeda(montante) + " difere do esperado "
+                        + moeda(esperado) + " (" + contas + " contas x $1000.00).";
+                log(VERMELHO + msg + NORMAL);
+                return new RespostaOperacao(false, msg, esperado, montante);
+            }
+            pausar(300);
+            montante = montanteTotal();
+            if (montante < 0) {
+                break;
+            }
+        }
         return new RespostaOperacao(true, "Montante total consultado.", montante, montante);
+    }
+
+    /**
+     * Nº de contas para a auditoria. O IDadosService não tem contagem, então percorre os UIDs
+     * sequenciais do Controle (1001, 1002...) e para após LACUNAS_TOLERADAS UIDs vazios seguidos
+     * (lacuna = UID reservado cuja criação falhou). null = Dados indisponível.
+     */
+    private Integer contarContas() {
+        int contas = 0;
+        int vaziosSeguidos = 0;
+        try {
+            IDadosService d = dados.obter();
+            for (long uid = PRIMEIRO_UID; vaziosSeguidos < LACUNAS_TOLERADAS; uid++) {
+                if (d.buscarContaPorUid(String.valueOf(uid)) != null) {
+                    contas++;
+                    vaziosSeguidos = 0;
+                } else {
+                    vaziosSeguidos++;
+                }
+            }
+            return contas;
+        } catch (RemoteException | RuntimeException e) {
+            dados.invalidar();
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------- infraestrutura
@@ -278,11 +338,19 @@ public class GatewayServiceImpl implements IBancoGateway {
     }
 
     private void pausar() {
+        pausar(esperaEntreTentativasMs);
+    }
+
+    private static void pausar(long ms) {
         try {
-            Thread.sleep(esperaEntreTentativasMs);
+            Thread.sleep(ms);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // preserva o sinal de interrupção
         }
+    }
+
+    private static String moeda(double valor) {
+        return String.format(java.util.Locale.US, "$%.2f", valor);
     }
 
     /** Causa mais interna da exceção, para o log. */

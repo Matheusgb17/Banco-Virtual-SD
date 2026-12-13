@@ -12,6 +12,9 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import common.Conta;
 import common.IBancoGateway;
@@ -21,7 +24,8 @@ import common.Transacao;
 /**
  * Cliente CLI (UC01). Só conhece o Gateway: transparência de localização.
  * Lookup via Naming.lookup("//host:porta/Banco"); cada opção = uma chamada RPC síncrona.
- * Reconexão: 5 tentativas a cada 3 s (UC01-FE01). Rodapé de auditoria (UC06).
+ * Reconexão: 5 tentativas a cada 3 s (UC01-FE01). Rodapé de auditoria atualizado a cada
+ * resposta e por uma thread a cada 5 s; divergência aparece em vermelho (UC06).
  * Estado local: só UID logado e último montante; a sessão real fica no Controle.
  */
 public class ClienteCLI {
@@ -30,11 +34,15 @@ public class ClienteCLI {
     private static final long ESPERA_RECONEXAO_MS = 3000; // UC01-FE01
     private static final String LINHA = "------------------------------------------------------------";
 
+    private static final long INTERVALO_AUDITORIA_S = 5;  // UC06-a: thread em segundo plano
+
     private final String url;            // //host:porta/Banco
     private final BufferedReader entrada;
-    private IBancoGateway gateway;       // stub; trocado a cada reconexão
-    private String uidLogado;            // null = deslogado
-    private Double ultimoMontante;       // null = ainda sem resposta
+    // volatile: lidos também pela thread de auditoria.
+    private volatile IBancoGateway gateway;   // stub; trocado a cada reconexão
+    private volatile String uidLogado;        // null = deslogado
+    private volatile Double ultimoMontante;   // null = ainda sem resposta
+    private volatile String alertaAuditoria;  // null = sem divergência (UC06-FE01)
 
     public ClienteCLI(String host, int porta) {
         this.url = "//" + host + ":" + porta + "/" + IBancoGateway.NOME_RMI;
@@ -56,6 +64,7 @@ public class ClienteCLI {
             return;
         }
         System.out.println("Conectado ao Gateway.");
+        iniciarAuditoriaEmSegundoPlano();
 
         // Deslogado → menu inicial; logado → menu da conta.
         boolean continuar = true;
@@ -121,8 +130,12 @@ public class ClienteCLI {
             case "4":
                 transferir();
                 break;
-            case "5":
-                exibir(chamar(g -> g.obterMontanteTotal(), true));
+            case "5": // auditoria imediata, sem esperar a thread
+                RespostaOperacao r = chamar(g -> g.obterMontanteTotal(), true);
+                exibir(r);
+                if (r != null && (r.isSucesso() || ehDivergencia(r))) {
+                    alertaAuditoria = ehDivergencia(r) ? r.getMensagem() : null;
+                }
                 break;
             case "0":
                 logout();
@@ -308,7 +321,9 @@ public class ClienteCLI {
         if (r == null) {
             return;
         }
-        if (r.getMensagem() != null) {
+        if (ehDivergencia(r)) {
+            System.out.println(GatewayServiceImpl.VERMELHO + r.getMensagem() + GatewayServiceImpl.NORMAL);
+        } else if (r.getMensagem() != null) {
             System.out.println((r.isSucesso() ? "[OK] " : "[FALHA] ") + r.getMensagem());
         }
         atualizarMontante(r);
@@ -324,6 +339,45 @@ public class ClienteCLI {
         }
     }
 
+    /**
+     * UC06-a/FE01: thread daemon que consulta o montante a cada 5 s, sem bloquear o menu.
+     * Só o obterMontanteTotal faz a conferência de divergência no Gateway.
+     * Não reconecta: se o Gateway cair, quem reconecta é a próxima opção do menu.
+     */
+    private void iniciarAuditoriaEmSegundoPlano() {
+        ScheduledExecutorService auditor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "auditoria");
+            t.setDaemon(true); // não impede o programa de encerrar
+            return t;
+        });
+        auditor.scheduleWithFixedDelay(this::auditar, INTERVALO_AUDITORIA_S, INTERVALO_AUDITORIA_S, TimeUnit.SECONDS);
+    }
+
+    private void auditar() {
+        try {
+            RespostaOperacao r = gateway.obterMontanteTotal();
+            atualizarMontante(r);
+            String anterior = alertaAuditoria;
+            if (ehDivergencia(r)) {
+                alertaAuditoria = r.getMensagem();
+                if (!r.getMensagem().equals(anterior)) { // avisa na hora, uma vez por alerta
+                    System.out.println();
+                    System.out.println(GatewayServiceImpl.VERMELHO + "[AUDITORIA] ALERTA: " + r.getMensagem()
+                            + GatewayServiceImpl.NORMAL);
+                }
+            } else if (r.isSucesso()) {
+                alertaAuditoria = null;
+            }
+        } catch (Exception e) {
+            // Gateway fora: ignora; o rodapé fica com o último valor conhecido.
+        }
+    }
+
+    private static boolean ehDivergencia(RespostaOperacao r) {
+        return r != null && r.getMensagem() != null
+                && r.getMensagem().startsWith(GatewayServiceImpl.PREFIXO_DIVERGENCIA);
+    }
+
     /** UC06-c: formato exigido. Deve ser nº de contas × $1.000; -1 = Dados fora do ar. */
     private void rodape() {
         System.out.println(LINHA);
@@ -336,6 +390,10 @@ public class ClienteCLI {
             valor = moeda(ultimoMontante);
         }
         System.out.println("[AUDITORIA] Montante Total Circulante no Banco: " + valor);
+        String alerta = alertaAuditoria;
+        if (alerta != null) { // UC06-FE01: alerta em vermelho
+            System.out.println(GatewayServiceImpl.VERMELHO + "[AUDITORIA] ALERTA: " + alerta + GatewayServiceImpl.NORMAL);
+        }
         System.out.println(LINHA);
     }
 

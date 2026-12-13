@@ -1,0 +1,220 @@
+BANCO VIRTUAL SD - LEIAME
+=========================
+
+Trabalho Final de Sistemas Distribuidos I - IFMG Campus Formiga
+Prof. Everthon Valadao
+Grupo: Matheus, Luisa, Maria
+
+
+1. VISAO GERAL
+--------------
+
+Sistema bancario em tres camadas, ligadas por Java RMI:
+
+  Cliente CLI --RMI--> Gateway "Banco" --RMI--> Controle (cluster JGroups)
+                                       \-RMI--> Dados    (cluster JGroups)
+
+  borda/     Cliente CLI e Gateway (servico "Banco" no RMI Registry)
+  controle/  Regras de negocio, sessoes, UIDs e travas distribuidas
+  dados/     Contas, extratos, replicacao com quorum e persistencia
+  common/    Contratos RMI (interfaces) e classes compartilhadas
+
+Controle e Dados rodam em clusters de 3 nos. O coordenador de cada
+cluster (primeiro membro da visao do JGroups, com maioria) publica o
+servico no RMI Registry. Se ele cair, o proximo assume e o Gateway
+refaz o lookup sozinho.
+
+
+2. REQUISITOS
+-------------
+
+  - JDK 11 ou superior (java, javac e jar no PATH, ou JAVA_HOME definido)
+  - Shell POSIX (sh, bash, dash)
+  - Multicast UDP habilitado entre os nos (para o JGroups)
+  - Biblioteca ja incluida: lib/jgroups-5.3.24.Final.jar
+
+
+3. ESTRUTURA DO PACOTE
+----------------------
+
+  src/                    codigo-fonte (common, borda, controle, dados)
+  bin/                    .class compilados e .jar executaveis
+  lib/                    dependencias (JGroups)
+  config/                 jgroups-controle.xml e jgroups-dados.xml
+  build_and_run.sh        script de compilacao, execucao e testes
+  LEIAME.txt              este arquivo
+  logs/                   (gerado) logs e PIDs dos processos em fundo
+  dados_persistidos/      (gerado) estado em disco dos nos de Dados
+
+
+4. COMPILACAO
+-------------
+
+  $ chmod +x build_and_run.sh
+  $ ./build_and_run.sh build
+
+Compila src/ em bin/ e gera:
+
+  bin/common.jar  bin/dados.jar  bin/controle.jar
+  bin/gateway.jar bin/cliente.jar
+
+Os demais comandos compilam sozinhos se os .jar nao existirem.
+
+
+5. EXECUCAO RAPIDA (UM COMANDO)
+-------------------------------
+
+  $ ./build_and_run.sh infra      # registry + 3 Dados + 3 Controle
+                                  # + Gateway, em segundo plano
+  $ ./build_and_run.sh cliente    # um terminal para cada cliente
+  $ ./build_and_run.sh status     # processos em fundo e PIDs
+  $ ./build_and_run.sh parar      # encerra tudo
+
+Logs de cada processo: logs/<nome>.log  (ex.: logs/Controle-1.log)
+PIDs de cada processo: logs/<nome>.pid
+
+Se nao houver RMI Registry na porta, o script sobe um em segundo
+plano automaticamente (common.rmi.ServidorNomes, que cria o
+rmiregistry e aceita registros de nos em outras maquinas).
+
+
+6. EXECUCAO MANUAL (UM TERMINAL POR PROCESSO)
+---------------------------------------------
+
+  $ ./build_and_run.sh registry
+  $ ./build_and_run.sh dados Dados-1
+  $ ./build_and_run.sh dados Dados-2
+  $ ./build_and_run.sh dados Dados-3
+  $ ./build_and_run.sh controle Controle-1
+  $ ./build_and_run.sh controle Controle-2
+  $ ./build_and_run.sh controle Controle-3
+  $ ./build_and_run.sh gateway
+  $ ./build_and_run.sh cliente
+
+Um no so atende quando enxerga a maioria do cluster (2 de 3).
+
+Variaveis de ambiente (opcionais):
+
+  HOST_REGISTRO     maquina do RMI Registry        (padrao: localhost)
+  PORTA_REGISTRO    porta do RMI Registry          (padrao: 1099)
+  TAMANHO_CLUSTER   nos por cluster                (padrao: 3)
+  JAVA_OPTS         opcoes extras da JVM
+
+Exemplo:  $ PORTA_REGISTRO=2000 ./build_and_run.sh infra
+
+
+7. VARIAS MAQUINAS NA REDE LOCAL
+--------------------------------
+
+Na maquina A (IP 192.168.0.10, por exemplo):
+
+  $ ./build_and_run.sh registry
+
+Nas demais, apontando para A:
+
+  $ HOST_REGISTRO=192.168.0.10 ./build_and_run.sh dados Dados-1
+  $ HOST_REGISTRO=192.168.0.10 ./build_and_run.sh controle Controle-1
+  $ HOST_REGISTRO=192.168.0.10 ./build_and_run.sh gateway
+  $ HOST_REGISTRO=192.168.0.10 ./build_and_run.sh cliente
+
+Para forcar o IP anunciado por um processo:
+
+  $ JAVA_OPTS="-Djava.net.preferIPv4Stack=true \
+      -Djava.rmi.server.hostname=<ip>" ./build_and_run.sh gateway
+
+
+8. USO DO CLIENTE
+-----------------
+
+Menu inicial:  1) Criar conta   2) Login   0) Sair
+Menu da conta: 1) Saldo  2) Extrato  3) Pesquisar cliente
+               4) Transferir  5) Atualizar auditoria  0) Logout
+
+  - Toda conta nova recebe deposito inicial de $1000.00.
+  - O UID da conta e mostrado na criacao; use-o no login.
+  - Valores aceitam "150.50", "150,50" e "1.500,50".
+  - Rodape em toda tela da conta:
+      [AUDITORIA] Montante Total Circulante no Banco: $XXXX.XX
+    Atualizado a cada resposta e por uma thread a cada 5 s.
+    Deve ser sempre (numero de contas) x $1000.00; se divergir,
+    aparece um ALERTA em vermelho no cliente e no log do Gateway.
+  - Se o Gateway cair, o cliente tenta reconectar 5 vezes, a cada
+    3 s, e continua logado quando o Gateway volta.
+
+
+9. TESTE PONTA A PONTA AUTOMATICO
+---------------------------------
+
+  $ ./build_and_run.sh teste
+
+Sobe a infraestrutura se ela nao estiver no ar e confere:
+
+  1. abertura de duas contas com deposito inicial de $1000.00
+  2. login, transferencia de $150.50, saldo ($849.50), extrato e
+     rodape de auditoria sem divergencia
+  3. saldo do destino ($1150.50) e extrato com o recebimento
+  4. recusa de senha errada e de transferencia sem saldo
+
+Cada item mostra [PASSOU] ou [FALHOU]; saidas em logs/teste*.txt.
+
+
+10. TESTES DE FALHA
+-------------------
+
+Com a infraestrutura no ar (./build_and_run.sh infra):
+
+a) Queda do coordenador do Controle (UC13)
+
+  $ kill -9 $(cat logs/Controle-1.pid)
+  $ grep "refazendo lookup" logs/Gateway.log
+  $ grep coordenador logs/Controle-2.log
+  $ ./build_and_run.sh teste
+
+  Esperado: Controle-2 assume e publica "Controle"; o Gateway refaz
+  o lookup; clientes logados continuam logados; o teste passa.
+
+b) Queda do coordenador dos Dados (UC14)
+
+  $ kill -9 $(cat logs/Dados-1.pid)
+  $ grep coordenador logs/Dados-2.log
+  $ ./build_and_run.sh teste
+
+  Esperado: Dados-2 assume; saldos e extratos continuam iguais e o
+  montante da auditoria nao muda.
+
+c) Queda e retorno do Gateway (UC06)
+
+  $ kill -9 $(cat logs/Gateway.pid)
+    (no cliente, escolha uma opcao: aparece
+     "Conexao perdida com o Gateway. Tentando reconectar em 3s...")
+  $ ./build_and_run.sh gateway      # em ate 15 s
+    (o cliente reconecta e continua logado)
+
+d) Retorno de uma replica de Dados (UC11)
+
+  $ kill -9 $(cat logs/Dados-3.pid)
+    (faca algumas transferencias pelo cliente)
+  $ ./build_and_run.sh dados Dados-3
+
+  Esperado: o terminal do Dados-3 mostra "[STATE TRANSFER]" e a
+  replica fica com todas as contas e historicos.
+
+e) Transferencias cruzadas simultaneas (UC07, sem deadlock)
+
+  Abra dois clientes, logue em contas A e B e transfira ao mesmo
+  tempo A -> B e B -> A. As duas terminam e o montante nao muda.
+
+Ao final:
+
+  $ ./build_and_run.sh parar
+
+
+11. PROBLEMAS COMUNS
+--------------------
+
+  - "Permission denied": rode  chmod +x build_and_run.sh
+  - Nos nao se enxergam: confira multicast UDP e firewall; numa so
+    maquina o script ja usa -Djgroups.bind_addr=127.0.0.1
+  - Porta em uso: use outra, ex.  PORTA_REGISTRO=2000
+  - Estado antigo dos Dados: ./build_and_run.sh parar e apague
+    dados_persistidos/ para comecar do zero
