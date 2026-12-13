@@ -2,3 +2,5 @@
 *.log
 
 dados_persistidos/
+
+logs/

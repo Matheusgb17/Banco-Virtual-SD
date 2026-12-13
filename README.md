@@ -24,7 +24,9 @@ src/borda/       Gateway (serviço "Banco") e cliente CLI
 src/controle/    Camada de Controle
 config/          Pilhas de protocolos JGroups (XML)
 lib/             Dependências (JGroups 5.3.24)
-bin/             Classes compiladas
+bin/             Classes compiladas e .jar executáveis
+build_and_run.sh Compilação, implantação e teste ponta a ponta (UC12)
+LEIAME.txt       Instruções POSIX para compilar, rodar e reproduzir os testes
 ```
 
 ## Situação
@@ -34,7 +36,7 @@ bin/             Classes compiladas
 | Contratos (`common`) | Pronto |
 | Controle | Pronto, validado com a camada de Dados simulada |
 | Dados | Pendente |
-| Borda (cliente e Gateway) | UC01 pronto (cliente CLI e Gateway), validado com o Controle real e a camada de Dados simulada |
+| Borda (cliente e Gateway) | UC01, UC06 e UC12 prontos; teste ponta a ponta e queda dos coordenadores validados com Controle e Dados reais (3 nós cada) |
 
 ## Relatório
 
@@ -49,7 +51,19 @@ Cada integrante preenche a seção da sua camada. Introdução, decisões de pro
 - JDK 11 ou superior
 - Rede com multicast UDP habilitado entre os nós
 
-## Compilação
+## Script de automação (UC12)
+
+```sh
+./build_and_run.sh build      # compila e gera bin/*.jar
+./build_and_run.sh infra      # registry + 3 Dados + 3 Controle + Gateway em segundo plano
+./build_and_run.sh cliente    # abre um cliente
+./build_and_run.sh teste      # teste ponta a ponta automático
+./build_and_run.sh parar      # encerra os processos em segundo plano
+```
+
+Também aceita `registry`, `dados <nome>`, `controle <nome>`, `gateway` e `status`. Sem RMI Registry na porta, o script sobe um em segundo plano. Detalhes e testes de falha no `LEIAME.txt`.
+
+## Compilação manual
 
 ```sh
 mkdir -p bin
@@ -114,6 +128,8 @@ Os dois aceitam `[hostRegistro] [portaRegistro]`, com padrão `localhost 1099`.
 - **Transferência:** um UUID por pedido do cliente, reaproveitado em todas as repetições.
 - **Cliente CLI:** menu inicial (criar conta, login, sair) e menu da conta (saldo, extrato, pesquisa, transferência, auditoria, logout), com o rodapé `[AUDITORIA] Montante Total Circulante no Banco`.
 - **Reconexão:** se o Gateway cair, o cliente tenta 5 vezes, a cada 3 s, e confirma o novo stub com uma chamada antes de usá-lo. Consultas são repetidas sozinhas; abertura de conta e transferência não, para não executarem duas vezes.
+- **Auditoria (UC06):** o rodapé é atualizado a cada resposta e por uma thread do cliente a cada 5 s. Em `obterMontanteTotal` o Gateway confere se o montante é igual a nº de contas × $1.000 (contando os UIDs sequenciais nos Dados); se a diferença persistir em 3 conferências, responde com `[DIVERGÊNCIA]` e o cliente mostra o alerta em vermelho.
+- **Republicação:** o Gateway confere o Registry a cada 2 s e publica `Banco` de novo se ele tiver reiniciado.
 
 ## Camada de Controle
 
