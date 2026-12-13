@@ -30,6 +30,7 @@ public class CanalDados implements Receiver, AutoCloseable {
     private final int tamanhoCluster;
     private final int maioria;
     private final DadosEmMemoria bancoMemoria;
+    private final PersistenciaLocal persistencia;
     private final ExecutorService avisos = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "dados-lideranca");
         t.setDaemon(true);
@@ -49,6 +50,7 @@ public class CanalDados implements Receiver, AutoCloseable {
         this.tamanhoCluster = tamanhoCluster;
         this.maioria = tamanhoCluster / 2 + 1;
         this.bancoMemoria = new DadosEmMemoria();
+        this.persistencia = new PersistenciaLocal(nomeNo);
     }
 
     public void aoMudarLideranca(Consumer<Boolean> ouvinte) {
@@ -57,13 +59,20 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     public void iniciar() throws Exception {
         try {
+            // 1. Recupera estado salvo em disco antes de ingressar no cluster (UC10)
+            EstadoDados estadoDisco = persistencia.carregar();
+            if (estadoDisco != null) {
+                bancoMemoria.restaurarSnapshot(estadoDisco);
+            }
+
             metodoAplicarOperacao = CanalDados.class.getMethod("aplicarOperacao", OperacaoDados.class);
             canal = new JChannel(caminhoXml);
             canal.setName(nomeNo);
             despachante = new RpcDispatcher(canal, this).setReceiver(this);
             canal.connect(NOME_CLUSTER);
             System.out.println("[" + nomeNo + "] Conectado ao cluster '" + NOME_CLUSTER
-                    + "' (Quórum exigido: " + maioria + "/" + tamanhoCluster + ").");
+                    + "' (Quórum exigido: " + maioria + "/" + tamanhoCluster
+                    + " | Versão local: " + bancoMemoria.getVersaoEstado() + ").");
         } catch (Exception e) {
             System.err.println("[FE01 - ERRO DE INICIALIZAÇÃO] Falha ao carregar XML ou iniciar canal JGroups: " + e.getMessage());
             throw e;
@@ -79,7 +88,7 @@ public class CanalDados implements Receiver, AutoCloseable {
         return v != null && v.size() >= maioria;
     }
 
-    // ---- métodos de escrita com quórum de maioria  ----
+    // ---- Métodos de Escrita com Quórum de Maioria (UC09) ----
 
     public boolean replicarInsercao(Conta conta) throws Exception {
         return replicarComQuorum(OperacaoDados.inserir(conta));
@@ -112,7 +121,6 @@ public class CanalDados implements Receiver, AutoCloseable {
                     + (visao != null ? visao.size() : 0) + ", exigido: " + maioria + ").");
         }
 
-        // Filtro de quórum: libera a chamada assim que o número de ACKs positivos atingir a maioria
         AtomicInteger confirmacoes = new AtomicInteger(0);
         RspFilter filtroMaioria = new RspFilter() {
             @Override
@@ -154,37 +162,41 @@ public class CanalDados implements Receiver, AutoCloseable {
     // ---- Método invocado remotamente pelo RpcDispatcher em TODAS as réplicas ----
 
     public boolean aplicarOperacao(OperacaoDados op) {
+        boolean sucesso = false;
         switch (op.getTipo()) {
             case INSERIR:
-                boolean inseriu = bancoMemoria.inserirConta(op.getConta());
-                System.out.println("[" + nomeNo + "][RÉPLICA] INSERIR conta " + op.getUid() + " -> " + inseriu);
-                return inseriu;
+                sucesso = bancoMemoria.inserirConta(op.getConta());
+                System.out.println("[" + nomeNo + "][RÉPLICA] INSERIR conta " + op.getUid() + " -> " + sucesso);
+                break;
 
             case ATUALIZAR:
-                boolean atualizou = bancoMemoria.atualizarConta(op.getConta());
-                System.out.println("[" + nomeNo + "][RÉPLICA] ATUALIZAR conta " + op.getUid() + " -> " + atualizou);
-                return atualizou;
+                sucesso = bancoMemoria.atualizarConta(op.getConta());
+                System.out.println("[" + nomeNo + "][RÉPLICA] ATUALIZAR conta " + op.getUid() + " -> " + sucesso);
+                break;
 
             case REMOVER:
-                boolean removeu = bancoMemoria.removerConta(op.getUid());
-                System.out.println("[" + nomeNo + "][RÉPLICA] REMOVER conta " + op.getUid() + " -> " + removeu);
-                return removeu;
+                sucesso = bancoMemoria.removerConta(op.getUid());
+                System.out.println("[" + nomeNo + "][RÉPLICA] REMOVER conta " + op.getUid() + " -> " + sucesso);
+                break;
 
             case REGISTRAR_TRANSACAO:
                 bancoMemoria.registrarTransacao(op.getUid(), op.getTransacao());
+                sucesso = true;
                 System.out.println("[" + nomeNo + "][RÉPLICA] TRANSACAO conta " + op.getUid());
-                return true;
+                break;
 
             case TRANSFERIR:
-                boolean transferiu = bancoMemoria.executarTransferenciaLocal(
+                sucesso = bancoMemoria.executarTransferenciaLocal(
                         op.getUid(), op.getUidDestino(), op.getValor(), op.getIdTransacao(), op.getTimestamp());
                 System.out.println("[" + nomeNo + "][RÉPLICA] TRANSFERIR " + op.getUid()
-                        + " -> " + op.getUidDestino() + " (R$ " + op.getValor() + ") -> " + transferiu);
-                return transferiu;
-
-            default:
-                return false;
+                        + " -> " + op.getUidDestino() + " (R$ " + op.getValor() + ") -> " + sucesso);
+                break;
         }
+
+        if (sucesso) {
+            persistencia.salvar(bancoMemoria.gerarSnapshot());
+        }
+        return sucesso;
     }
 
     // ---- Receiver (View) ----
@@ -217,6 +229,7 @@ public class CanalDados implements Receiver, AutoCloseable {
 
     @Override
     public void close() {
+        persistencia.salvar(bancoMemoria.gerarSnapshot());
         avisos.shutdownNow();
         if (despachante != null) {
             despachante.stop();
