@@ -34,8 +34,8 @@ LEIAME.txt       Instruções POSIX para compilar, rodar e reproduzir os testes
 | Camada | Estado |
 |---|---|
 | Contratos (`common`) | Pronto |
-| Controle | Pronto, validado com a camada de Dados simulada |
-| Dados | Pendente |
+| Controle | Pronto, com persistência em disco; validado com a camada de Dados real |
+| Dados | Pronto: replicação com quórum, SEQUENCER, persistência com CRC32, transferência de estado e conciliação no religamento |
 | Borda (cliente e Gateway) | UC01, UC06 e UC12 prontos; teste ponta a ponta e queda dos coordenadores validados com Controle e Dados reais (3 nós cada) |
 
 ## Relatório
@@ -140,6 +140,12 @@ Os dois aceitam `[hostRegistro] [portaRegistro]`, com padrão `localhost 1099`.
 - **Eleição:** o primeiro membro da visão do JGroups é o coordenador e publica o serviço `Controle` no RMI Registry. Quando ele cai, o próximo assume e refaz o registro.
 - **Sincronização:** um nó que entra no grupo recebe sessões, contador de UIDs e transferências em andamento do coordenador.
 - **Partição de rede:** só a partição com a maioria dos nós atende. Quando as partições se unem, os nós da minoria copiam o estado da maioria antes de voltar a concorrer à coordenação.
+- **Persistência:** a cada 5 s, e ao encerrar, cada nó grava sessões, contador de UIDs e transferências em andamento em `dados_persistidos/controle_<nome>.dat` (escreve em `.tmp` e renomeia). Ao iniciar, carrega esse arquivo; se já houver grupo no ar, o estado recebido do coordenador prevalece.
+
+## Camada de Dados
+
+- **Religamento após queda total:** cada nó carrega o próprio disco e fica "aguardando conciliação". Quando a maioria está online, os nós trocam a versão do estado (`infoEstado`, via RPC do JGroups) e copiam o da maior versão; como toda escrita é confirmada por maioria, a maior versão de qualquer maioria contém tudo o que foi confirmado. Só depois disso o coordenador publica `Dados` e atende.
+- **Nó que volta com o grupo em operação:** adota o estado do coordenador, mesmo que o seu tenha versão maior (escritas sem quórum não valem).
 
 ## Convenções entre as camadas
 

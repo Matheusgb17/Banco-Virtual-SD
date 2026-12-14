@@ -42,11 +42,21 @@ public class CanalDados implements Receiver, AutoCloseable {
         return t;
     });
 
+    // Conciliação no reinício: ninguém atende até comparar versões com a maioria e copiar a mais nova.
+    private final ExecutorService conciliador = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "dados-conciliacao");
+        t.setDaemon(true);
+        return t;
+    });
+
     private JChannel canal;
     private RpcDispatcher despachante;
     private Method metodoAplicarOperacao;
+    private Method metodoInfoEstado;
     private volatile View visao;
     private volatile boolean lider;
+    private volatile boolean conciliado;          // já comparou o estado com a maioria
+    private volatile boolean aceitarEstadoAntigo; // força o setState a aceitar versão menor
     private volatile Consumer<Boolean> ouvinteLideranca = l -> { };
 
     public CanalDados(String caminhoXml, String nomeNo, int tamanhoCluster) {
@@ -71,6 +81,7 @@ public class CanalDados implements Receiver, AutoCloseable {
             }
 
             metodoAplicarOperacao = CanalDados.class.getMethod("aplicarOperacao", OperacaoDados.class);
+            metodoInfoEstado = CanalDados.class.getMethod("infoEstado");
             canal = new JChannel(caminhoXml);
             canal.setName(nomeNo);
             despachante = new RpcDispatcher(canal, this).setReceiver(this);
@@ -86,6 +97,7 @@ public class CanalDados implements Receiver, AutoCloseable {
             System.out.println("[" + nomeNo + "] Conectado ao cluster '" + NOME_CLUSTER
                     + "' (Quórum exigido: " + maioria + "/" + tamanhoCluster
                     + " | Versão local: " + bancoMemoria.getVersaoEstado() + ").");
+            agendarConciliacao(); // a visão pode ter chegado antes do canal estar pronto
         } catch (Exception e) {
             System.err.println("[FE01 - ERRO DE INICIALIZAÇÃO] Falha ao iniciar canal ou transferir estado: " + e.getMessage());
             throw e;
@@ -127,7 +139,7 @@ public class CanalDados implements Receiver, AutoCloseable {
             }
 
             long versaoAnterior = bancoMemoria.getVersaoEstado();
-            if (snapshotRecebido.getVersaoEstado() >= versaoAnterior) {
+            if (snapshotRecebido.getVersaoEstado() >= versaoAnterior || aceitarEstadoAntigo) {
                 bancoMemoria.restaurarSnapshot(snapshotRecebido);
                 persistencia.salvar(snapshotRecebido);
                 System.out.println("[" + nomeNo + "][STATE TRANSFER] Estado aplicado com sucesso | Versão: "
@@ -251,25 +263,112 @@ public class CanalDados implements Receiver, AutoCloseable {
     }
 
     // Define o coordenador como o primeiro membro da visão, desde que haja maioria ativa
+    // e o estado já tenha sido conciliado com a maioria
     @Override
     public void viewAccepted(View novaView) {
         this.visao = novaView;
-        boolean eraLider = lider;
-        lider = novaView != null
-                && !novaView.getMembers().isEmpty()
-                && novaView.getMembers().get(0).equals(canal.getAddress())
-                && novaView.size() >= maioria;
+        atualizarLideranca();
 
         System.out.println("[View JGroups - " + nomeNo + "] ID: " + novaView.getViewId()
                 + " | Membros (" + novaView.size() + "/" + tamanhoCluster + "): " + novaView.getMembers()
                 + (lider ? " | COORDENADOR" : "")
-                + (novaView.size() >= maioria ? "" : " | SEM MAIORIA"));
+                + (novaView.size() >= maioria ? "" : " | SEM MAIORIA")
+                + (conciliado ? "" : " | AGUARDANDO CONCILIAÇÃO"));
 
+        agendarConciliacao();
+    }
+
+    private synchronized void atualizarLideranca() {
+        View v = visao;
+        boolean eraLider = lider;
+        lider = conciliado
+                && canal != null
+                && v != null
+                && !v.getMembers().isEmpty()
+                && v.getMembers().get(0).equals(canal.getAddress())
+                && v.size() >= maioria;
         if (lider || eraLider) {
             boolean agora = lider;
             try {
                 avisos.execute(() -> ouvinteLideranca.accept(agora));
             } catch (RejectedExecutionException ignored) { }
+        }
+    }
+
+    // ---------------------------------------------------------------- conciliação no reinício
+
+    /** RPC: [versão do estado local, 1 se este nó já está conciliado]. */
+    public long[] infoEstado() {
+        return new long[] {bancoMemoria.getVersaoEstado(), conciliado ? 1 : 0};
+    }
+
+    private void agendarConciliacao() {
+        if (conciliado || metodoInfoEstado == null || !temMaioria()) {
+            return;
+        }
+        try {
+            conciliador.execute(this::conciliar);
+        } catch (RejectedExecutionException ignored) { }
+    }
+
+    /**
+     * Religamento após queda total: cada nó carregou o próprio disco e eles podem estar em versões
+     * diferentes. Com a maioria online, pergunta a versão de todos e copia o estado:
+     *   - de um nó já conciliado (grupo já em operação): adota o do coordenador, mesmo se menor;
+     *   - senão, do nó com a maior versão. Escrita confirmada por quórum está em pelo menos
+     *     um nó de qualquer maioria, então a maior versão da maioria não perde nada confirmado.
+     * Só depois disso o nó pode ser coordenador e atender (exigirLider).
+     */
+    private void conciliar() {
+        if (conciliado || !temMaioria()) {
+            return;
+        }
+        try {
+            RspList<long[]> respostas = despachante.callRemoteMethods(null,
+                    new MethodCall(metodoInfoEstado), new RequestOptions(ResponseMode.GET_ALL, TIMEOUT_QUORUM_MS));
+
+            Address fonte = null;
+            long maiorVersao = bancoMemoria.getVersaoEstado();
+            boolean grupoEmOperacao = false;
+            View v = visao;
+            for (Address membro : v.getMembers()) { // ordem da visão: desempate pelo mais antigo
+                Rsp<long[]> rsp = respostas.get(membro);
+                if (rsp == null || !rsp.wasReceived() || rsp.hasException() || rsp.getValue() == null) {
+                    continue;
+                }
+                if (rsp.getValue()[1] == 1 && !membro.equals(canal.getAddress())) {
+                    grupoEmOperacao = true;
+                }
+            }
+            if (grupoEmOperacao) {
+                fonte = v.getMembers().get(0);
+            } else {
+                for (Address membro : v.getMembers()) {
+                    Rsp<long[]> rsp = respostas.get(membro);
+                    if (rsp != null && rsp.wasReceived() && !rsp.hasException() && rsp.getValue() != null
+                            && rsp.getValue()[0] > maiorVersao) {
+                        maiorVersao = rsp.getValue()[0];
+                        fonte = membro;
+                    }
+                }
+            }
+
+            if (fonte != null && !fonte.equals(canal.getAddress())) {
+                System.out.println("[" + nomeNo + "][CONCILIAÇÃO] copiando estado de " + fonte
+                        + (grupoEmOperacao ? " (grupo já em operação)" : " (versão " + maiorVersao + ")"));
+                aceitarEstadoAntigo = grupoEmOperacao;
+                try {
+                    canal.getState(fonte, TIMEOUT_ESTADO_MS);
+                } finally {
+                    aceitarEstadoAntigo = false;
+                }
+            }
+            conciliado = true;
+            System.out.println("[" + nomeNo + "][CONCILIAÇÃO] concluída | Versão: " + bancoMemoria.getVersaoEstado()
+                    + " | Contas: " + bancoMemoria.listarTodasContas().size());
+            atualizarLideranca();
+        } catch (Exception e) {
+            System.err.println("[" + nomeNo + "][CONCILIAÇÃO] falhou; nova tentativa na próxima visão: " + e);
         }
     }
 
@@ -280,6 +379,7 @@ public class CanalDados implements Receiver, AutoCloseable {
     @Override
     public void close() {
         persistencia.salvar(bancoMemoria.gerarSnapshot());
+        conciliador.shutdownNow();
         avisos.shutdownNow();
         if (despachante != null) {
             despachante.stop();

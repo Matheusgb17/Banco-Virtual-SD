@@ -4,6 +4,11 @@ import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -14,6 +19,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -60,6 +67,15 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         return t;
     });
 
+    // Persistência: estado gravado periodicamente para sobreviver ao desligamento de todos os nós.
+    private static final long INTERVALO_GRAVACAO_S = 5;
+    private final Path arquivoEstado;
+    private final ScheduledExecutorService gravador = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "controle-gravador");
+        t.setDaemon(true);
+        return t;
+    });
+
     private JChannel canal;
     private RpcDispatcher despachante;
     private Travas travas;
@@ -73,6 +89,8 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
         this.grupo = grupo;
         this.nomeNo = nomeNo;
         this.maioria = tamanhoCluster / 2 + 1;
+        this.arquivoEstado = Paths.get("dados_persistidos",
+                "controle_" + nomeNo.replaceAll("[^a-zA-Z0-9_-]", "_") + ".dat");
     }
 
     /** Recebe true quando o nó passa a liderar e false quando deixa de liderar. */
@@ -81,6 +99,8 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
     }
 
     public void conectar() throws Exception {
+        // Primeiro o disco; se houver grupo no ar, o estado dele substitui este no connect.
+        carregarDoDisco();
         canal = new JChannel(configuracao);
         canal.setName(nomeNo);
         despachante = new RpcDispatcher(canal, this);
@@ -96,13 +116,56 @@ public class ControleCluster implements EstadoControle, Receiver, AutoCloseable 
                 throw e;
             }
         }
+        gravador.scheduleWithFixedDelay(this::salvarEmDisco, INTERVALO_GRAVACAO_S, INTERVALO_GRAVACAO_S,
+                TimeUnit.SECONDS);
     }
 
     @Override
     public void close() {
+        gravador.shutdownNow();
+        salvarEmDisco();
         avisos.shutdownNow();
         if (canal != null) {
             canal.close();
+        }
+    }
+
+    // ---------------------------------------------------------------- persistência em disco
+
+    /**
+     * Grava o mesmo conteúdo do getState (sessões, contador de UIDs e transferências em andamento).
+     * Escreve num .tmp e renomeia: uma queda no meio da gravação não corrompe o .dat.
+     */
+    synchronized void salvarEmDisco() {
+        try {
+            Files.createDirectories(arquivoEstado.getParent());
+            Path temporario = arquivoEstado.resolveSibling(arquivoEstado.getFileName() + ".tmp");
+            try (OutputStream saida = Files.newOutputStream(temporario)) {
+                getState(saida);
+            }
+            try {
+                Files.move(temporario, arquivoEstado, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temporario, arquivoEstado, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            System.err.println("[Controle " + nomeNo + "] falha ao salvar o estado em disco: " + e);
+        }
+    }
+
+    /** Restaura o último estado salvo, se existir. Arquivo ilegível é ignorado (começa vazio). */
+    private void carregarDoDisco() {
+        if (!Files.exists(arquivoEstado)) {
+            return;
+        }
+        try (InputStream entrada = Files.newInputStream(arquivoEstado)) {
+            setState(entrada);
+            System.out.println("[Controle " + nomeNo + "] estado carregado do disco: " + sessoes.size()
+                    + " sessão(ões), contador de UIDs " + contadorUid.get() + ", "
+                    + requisicoes.size() + " transferência(s) registrada(s)");
+        } catch (Exception e) {
+            System.err.println("[Controle " + nomeNo + "] estado em disco ilegível; começando vazio: " + e);
         }
     }
 

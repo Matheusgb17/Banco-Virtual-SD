@@ -199,7 +199,32 @@ d) Retorno de uma replica de Dados (UC11)
   Esperado: o terminal do Dados-3 mostra "[STATE TRANSFER]" e a
   replica fica com todas as contas e historicos.
 
-e) Transferencias cruzadas simultaneas (UC07, sem deadlock)
+e) Queda de todos os nos do Controle (persistencia em disco)
+
+  Logue um cliente, espere 5 s e derrube os tres Controles:
+
+  $ kill -9 $(cat logs/Controle-1.pid) $(cat logs/Controle-2.pid) \
+      $(cat logs/Controle-3.pid)
+  $ ./build_and_run.sh controle Controle-1    (um terminal para cada)
+  $ ./build_and_run.sh controle Controle-2
+  $ ./build_and_run.sh controle Controle-3
+
+  Esperado: "estado carregado do disco" no terminal de cada no; o
+  cliente continua logado e novas contas seguem a numeracao.
+
+f) Religamento dos Dados com replicas em versoes diferentes
+
+  $ kill -9 $(cat logs/Dados-1.pid)       (Dados-1 fica para tras)
+  $ ./build_and_run.sh teste              (Dados-2 e 3 avancam)
+  $ kill -9 $(cat logs/Dados-2.pid) $(cat logs/Dados-3.pid)
+  $ ./build_and_run.sh dados Dados-1      (o desatualizado primeiro)
+  $ ./build_and_run.sh dados Dados-2      (em outro terminal)
+
+  Esperado: Dados-1 fica "AGUARDANDO CONCILIACAO" ate o Dados-2
+  entrar; entao mostra "copiando estado de Dados-2" e so depois
+  publica "Dados". O montante da auditoria inclui todas as contas.
+
+g) Transferencias cruzadas simultaneas (UC07, sem deadlock)
 
   Abra dois clientes, logue em contas A e B e transfira ao mesmo
   tempo A -> B e B -> A. As duas terminam e o montante nao muda.
