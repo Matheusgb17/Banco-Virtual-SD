@@ -3,7 +3,9 @@
 # Uso: ./build_and_run.sh [build|registry|dados|controle|gateway|cliente|infra|teste|status|parar]
 # Detalhes no LEIAME.txt.
 
+# -e: para no primeiro erro; -u: erro ao usar variavel nao definida.
 set -eu
+# Roda sempre a partir da pasta do script (caminhos src/, bin/, config/ relativos).
 cd "$(dirname "$0")"
 
 # ---------------------------------------------------------------- configuracao
@@ -50,6 +52,8 @@ EOF
 compilar() {
     echo "[build] compilando fontes..."
     mkdir -p bin "$LOGS"
+    # Lista de fontes num arquivo (@arquivo): evita linha de comando gigante.
+    # --release 11: bytecode roda em qualquer JDK 11+ do laboratorio.
     find src -name '*.java' > "$LOGS/fontes.txt"
     "$JAVAC" -encoding UTF-8 --release 11 -cp "lib/*" -d bin @"$LOGS/fontes.txt"
 
@@ -66,6 +70,7 @@ compilar() {
 }
 
 # gerar_jar <nome> <classe principal> <class-path> <pacote>
+# O manifesto diz qual main rodar e onde achar as dependencias, entao basta "java -jar".
 gerar_jar() {
     printf 'Main-Class: %s\nClass-Path: %s\n' "$2" "$3" > "$LOGS/manifesto.txt"
     "$JAR" cfm "bin/$1.jar" "$LOGS/manifesto.txt" -C bin "$4"
@@ -78,6 +83,7 @@ garantir_build() {
 }
 
 # registro_ok [nome...]: o Registry responde e tem os servicos pedidos?
+# Feito em Java porque sh POSIX nao tem um jeito portavel de testar uma porta TCP.
 registro_ok() {
     "$JAVA" -cp bin borda.VerificarRegistro "$HOST" "$PORTA" "$@" >/dev/null 2>&1
 }
@@ -110,9 +116,11 @@ aguardar() {
 em_fundo() {
     nome="$1"; shift
     mkdir -p "$LOGS"
+    # nohup: o processo sobrevive ao fechar o terminal; &: roda em segundo plano.
+    # $JAVA_OPTS sem aspas de proposito: tem varias opcoes separadas por espaco.
     # shellcheck disable=SC2086
     nohup "$JAVA" $JAVA_OPTS "$@" > "$LOGS/$nome.log" 2>&1 &
-    echo $! > "$LOGS/$nome.pid"
+    echo $! > "$LOGS/$nome.pid"   # $! = PID do ultimo processo em fundo (usado no kill -9)
     echo "[infra] $nome iniciado (pid $!, log $LOGS/$nome.log)"
 }
 
@@ -183,7 +191,10 @@ teste() {
     nome_b="Teste Destino $marca"
 
     echo "[teste] 1. abertura de duas contas (deposito inicial automatico de \$1000.00)"
+    # O printf simula o usuario digitando: cada \n e um Enter no menu do cliente.
+    # Aqui: 1 (criar) / nome / senha, 1 / nome / senha, 0 (sair).
     printf '1\n%s\nsenhaA\n1\n%s\nsenhaB\n0\n' "$nome_a" "$nome_b" | cliente_roteiro "$LOGS/teste1.txt"
+    # UID gerado: linha "Guarde seu UID para fazer login: 1001" -> pega o que vem depois do ":".
     uid_a="$(grep 'Guarde seu UID' "$LOGS/teste1.txt" | sed -n '1s/.*: *//p' | tr -d '\r')"
     uid_b="$(grep 'Guarde seu UID' "$LOGS/teste1.txt" | sed -n '2s/.*: *//p' | tr -d '\r')"
     if [ -z "$uid_a" ] || [ -z "$uid_b" ]; then
@@ -227,6 +238,7 @@ teste() {
 }
 
 # ---------------------------------------------------------------- comandos
+# exec: o java substitui o shell, entao Ctrl+C e kill atingem o java direto.
 comando="${1:-}"
 nome="${2:-}"
 case "$comando" in

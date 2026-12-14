@@ -161,6 +161,8 @@ public class GatewayServiceImpl implements IBancoGateway {
     @Override
     public RespostaOperacao requisitarTransferencia(String uidOrigem, String uidDestino, double valor) {
         log("requisitarTransferencia " + uidOrigem + " -> " + uidDestino + " valor=" + valor);
+        // O UUID nasce aqui (e não no cliente) porque é o Gateway quem repete a chamada;
+        // o cliente nunca repete uma transferência sozinho.
         String idRequisicao = UUID.randomUUID().toString();
         RespostaOperacao resposta = null;
         for (int tentativa = 1; tentativa <= TENTATIVAS_TRANSFERENCIA; tentativa++) {
@@ -194,6 +196,7 @@ public class GatewayServiceImpl implements IBancoGateway {
                 break; // Dados oscilou: não dá para auditar agora
             }
             double esperado = contas * DEPOSITO_INICIAL;
+            // double não é exato (0.1 + 0.2 != 0.3): compara com tolerância de meio centavo.
             if (Math.abs(montante - esperado) < 0.005) {
                 return new RespostaOperacao(true, "Montante total consultado.", montante, montante);
             }
@@ -255,7 +258,11 @@ public class GatewayServiceImpl implements IBancoGateway {
         }
     }
 
-    /** null = sessão ok; senão, a resposta de erro. */
+    /**
+     * null = sessão ok; senão, a resposta de erro.
+     * A sessão mora no Controle (replicada no cluster), não aqui: por isso o Gateway pode
+     * cair e voltar sem deslogar ninguém, e qualquer Gateway atende qualquer cliente.
+     */
     private RespostaOperacao exigirSessao(String uid) {
         if (emBranco(uid)) {
             return falha(MSG_SESSAO_INVALIDA);
@@ -302,7 +309,7 @@ public class GatewayServiceImpl implements IBancoGateway {
                 pausar();
             }
         }
-        throw ultima;
+        throw ultima; // nunca null: o laço roda ao menos uma vez e toda saída sem return guarda a exceção
     }
 
     /**
@@ -317,7 +324,11 @@ public class GatewayServiceImpl implements IBancoGateway {
                 || e instanceof ServerException;
     }
 
-    /** Montante para o rodapé; vai em toda resposta. 2 tentativas rápidas para não atrasar. */
+    /**
+     * Montante para o rodapé; vai em toda resposta (UC06-b), então o cliente não precisa de
+     * chamada extra. Só 2 tentativas e sem pausa: é informação de debug e não pode atrasar
+     * a operação principal; se falhar, vai -1 e o rodapé mostra "indisponível".
+     */
     private double montanteTotal() {
         for (int tentativa = 1; tentativa <= 2; tentativa++) {
             try {

@@ -53,6 +53,7 @@ public final class GatewayNode {
         republicador.scheduleWithFixedDelay(() -> republicar(host, porta, stub), 2, 2, TimeUnit.SECONDS);
 
         // Mantém o processo vivo; as chamadas rodam em threads do RMI.
+        // (join na própria thread nunca termina: é um "esperar para sempre" sem gastar CPU.)
         Thread.currentThread().join();
     }
 
@@ -65,6 +66,8 @@ public final class GatewayNode {
             } catch (NotBoundException e) {
                 // não publicado: cai no rebind abaixo
             }
+            // equals de stubs RMI compara o objeto remoto (ObjID), não o proxy local:
+            // diferente = Registry novo (vazio) ou outro Gateway publicou por cima.
             if (!stub.equals(atual)) {
                 Publicador.publicar(localizarRegistro(host, porta), IBancoGateway.NOME_RMI, stub);
                 System.out.println("[Gateway] serviço \"" + IBancoGateway.NOME_RMI + "\" publicado novamente");

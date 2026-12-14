@@ -46,6 +46,7 @@ public class ClienteCLI {
 
     public ClienteCLI(String host, int porta) {
         this.url = "//" + host + ":" + porta + "/" + IBancoGateway.NOME_RMI;
+        // Um único leitor para todo o programa: criar vários sobre System.in perde texto no buffer.
         this.entrada = new BufferedReader(new InputStreamReader(System.in, Charset.defaultCharset()));
     }
 
@@ -355,12 +356,16 @@ public class ClienteCLI {
 
     private void auditar() {
         try {
+            // Roda em paralelo com o menu: lê o stub atual (volatile) e só grava campos volatile,
+            // então não precisa de synchronized.
             RespostaOperacao r = gateway.obterMontanteTotal();
             atualizarMontante(r);
             String anterior = alertaAuditoria;
             if (ehDivergencia(r)) {
                 alertaAuditoria = r.getMensagem();
                 if (!r.getMensagem().equals(anterior)) { // avisa na hora, uma vez por alerta
+                    // Linha em branco: o usuário pode estar no meio do "Opção: ", e o alerta
+                    // sairia colado no prompt. O rodapé repete o alerta no próximo menu.
                     System.out.println();
                     System.out.println(GatewayServiceImpl.VERMELHO + "[AUDITORIA] ALERTA: " + r.getMensagem()
                             + GatewayServiceImpl.NORMAL);
@@ -410,12 +415,16 @@ public class ClienteCLI {
         }
     }
 
-    /** $1000.00, como no exemplo do UC06. */
+    /** $1000.00, como no exemplo do UC06. Locale.US fixa o ponto decimal (pt-BR usaria vírgula). */
     private static String moeda(double valor) {
         return String.format(Locale.US, "$%.2f", valor);
     }
 
-    /** Aceita "1500", "1500.50", "1500,50" e "1.500,50". */
+    /**
+     * Aceita "1500", "1500.50", "1500,50" e "1.500,50".
+     * Regra: se tem vírgula, ela é o decimal (padrão brasileiro) e os pontos são milhar, então
+     * os pontos somem e a vírgula vira ponto. Sem vírgula, o ponto já é o decimal.
+     */
     static double lerValor(String texto) {
         String limpo = texto.trim().replace("$", "").replace(" ", "");
         if (limpo.contains(",")) {

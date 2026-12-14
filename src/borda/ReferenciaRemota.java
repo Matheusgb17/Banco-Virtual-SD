@@ -32,7 +32,11 @@ final class ReferenciaRemota<S extends Remote> {
         return nome;
     }
 
-    /** Usa o stub em cache ou faz lookup no Registry. */
+    /**
+     * Usa o stub em cache ou faz lookup no Registry.
+     * Sem synchronized: se duas threads fizerem lookup ao mesmo tempo, ambas recebem o mesmo
+     * stub do Registry; o pior caso é um lookup a mais, nunca um stub errado.
+     */
     S obter() throws RemoteException {
         S atual = stub;
         if (atual == null) {
