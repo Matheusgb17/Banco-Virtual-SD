@@ -40,11 +40,9 @@ LEIAME.txt       Instruções POSIX para compilar, rodar e reproduzir os testes
 
 ## Relatório
 
-O relatório técnico é escrito em conjunto no Google Docs:
+Relatório técnico entregue com o trabalho:
 
-https://docs.google.com/document/d/1x5z5l3oAunEEb-cLAgW6srTCjy6NYjogezKjJ_pRmVA/edit
-
-Cada integrante preenche a seção da sua camada. Introdução, decisões de projeto e conclusão são fechadas em conjunto, depois que as três partes estiverem prontas.
+https://docs.google.com/document/d/1EQGg1mV87nXadRYYafZPt9mij6nabpeWDg0ZW8A0eag/edit
 
 ## Requisitos
 
